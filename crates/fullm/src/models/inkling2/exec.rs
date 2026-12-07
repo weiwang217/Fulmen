@@ -15,7 +15,7 @@ use fullm_kernels::exec::{Executor, ExpertFmt, Fmt, Ink2Dims, Ink2Mtp};
 
 use super::{Ink2Config, PREFIX};
 use crate::models::paged::{Geometry, Paged};
-use crate::models::{BackendKind, DraftReq, LoadOptions, Model};
+use crate::models::{BackendKind, CacheDtype, DraftReq, LoadOptions, Model};
 use crate::st::{Dtype, SafeTensors};
 use crate::tensor::Precision;
 
@@ -403,6 +403,10 @@ impl Ink2Exec {
         if mlock && !locked_ok {
             tracing::warn!("could not wire the experts' pages (mlock failed: see ulimit -l); decoding will be slower");
         }
+        ensure!(
+            matches!(opts.kv_dtype, CacheDtype::Auto | CacheDtype::Bf16 | CacheDtype::F32),
+            "--kv-dtype: Inkling 2's cache is f32, or 16-bit on a GPU (auto)"
+        );
         // --trunk int8 / --head int8: the dense matrices as int8 with a scale per row (the GPU path)
         let w8 = |p: Precision, flag: &str| match p {
             Precision::Bf16 => Ok(false),
@@ -413,8 +417,9 @@ impl Ink2Exec {
         if dense || head {
             ex.ink2_int8(dense, head).map_err(|e| anyhow!(e))?;
         }
-        // FULLM_INK2_MTP=0: without the draft head
-        if std::env::var("FULLM_INK2_MTP").map_or(true, |v| v != "0") {
+        // FULLM_INK2_MTP=0, or speculation off: without the draft head (a step taps its features
+        // for it only when it is there)
+        if !opts.no_draft_head && std::env::var("FULLM_INK2_MTP").map_or(true, |v| v != "0") {
             load_mtp(&mut ex, &st, config, c).context("the draft head (mtp.safetensors)")?;
         }
         // the prefix cache: a page starts another sequence with the convolution histories kept for it

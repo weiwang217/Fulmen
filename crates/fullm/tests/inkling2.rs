@@ -50,7 +50,7 @@ fn load(backend: BackendKind) -> Box<dyn Model> {
     // amplifies a 1e-5 change in an activation several thousand times, more than the integer
     // path's tolerance allows (that path is checked on its own below)
     std::env::set_var("FULLM_INK2_SDOT", "0");
-    // the CPU path: on a Mac the steps otherwise run on the GPU (tests/inkling2_metal.rs)
+    // the CPU path: on a Mac the steps otherwise run on the GPU (tests/inkling2_gpu.rs)
     std::env::set_var("FULLM_INK2_METAL", "0");
     let opts = LoadOptions {
         max_seqs: 4,

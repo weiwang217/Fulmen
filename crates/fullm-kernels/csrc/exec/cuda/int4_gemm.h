@@ -32,22 +32,27 @@ struct Lists {
 // down: inter and width).
 bool shape_ok(int64_t width, int64_t inter);
 
-// The routed pairs' rows of x ([tokens][width] of fp16 or bf16) in pair-list order as fp16
+// The routed pairs' rows of x ([tokens][width] of fp16, bf16 or fp32) in pair-list order as fp16
 // (clamped, nearest even: the decode tiles' x), each 64-column chunk in the order the weights'
 // k-slots take (int4_gemm.cu: chunk_pos): xs fp16 [pairs][width].
-enum class XType { F16, BF16 };
+enum class XType { F16, BF16, F32 };
 void gather(__half *xs, const void *x, XType xt, const Lists &L, int k, int64_t width, int64_t pairs, cudaStream_t s);
+
+// The weights: INT4G, or FP4G (backend.h: E2M1 codes in the same fragment order, e4m3 scales per
+// row per 16 columns and a factor; the NVFP4 experts of Inkling 2, as the decode tiles read them), or
+// FP8F (backend.h: e4m3 values in that order, FP4G's scales and factor; Inkling 2's MXFP8 experts, a
+// copy made for this GEMM: the decode tiles read FP8G).
 
 // gate/up (each expert's w1, gate and up rows interleaved) of xs and its GLU (silu, or the
 // clamped form with b1 / b2 as moe_experts has it) into s16: fp16 [pairs][inter], pair-list
 // order, chunks in the same k order (the down GEMM's activations). rows: the rows xs's buffer
 // holds (at least the pairs; the activation loads read whole 128-row blocks).
 void gate_up(__half *s16, const __half *xs, int64_t rows, const Lists &L, const Backend::ExpertW *table,
-             int64_t width, int64_t inter, bool silu, float b1, float b2, cudaStream_t s);
+             int64_t width, int64_t inter, bool silu, float b1, float b2, cudaStream_t s, WFmt fmt = WFmt::INT4G);
 
-// down (w2) of s16 (rows: as above) into dn: bf16 [pairs][width], pair-list order.
-void down(uint16_t *dn, const __half *s16, int64_t rows, const Lists &L, const Backend::ExpertW *table, int64_t width,
-          int64_t inter, cudaStream_t s);
+// down (w2) of s16 (rows: as above) into dn: bf16 (out32: fp32) [pairs][width], pair-list order.
+void down(void *dn, const __half *s16, int64_t rows, const Lists &L, const Backend::ExpertW *table, int64_t width,
+          int64_t inter, cudaStream_t s, WFmt fmt = WFmt::INT4G, bool out32 = false);
 
 
 }  // namespace fullm::int4_gemm

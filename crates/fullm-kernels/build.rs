@@ -37,6 +37,8 @@ fn main() {
         .file(csrc.join("exec/k3_exec.cpp"))
         .file(csrc.join("exec/dense_exec.cpp"))
         .file(csrc.join("exec/ink2_exec.cpp"))
+        .file(csrc.join("exec/ink2_graph.cpp"))
+        .file(csrc.join("exec/ink2_emu.cpp"))
         .flag_if_supported("-fno-math-errno")
         .flag_if_supported("-pthread")
         .warnings(true);
@@ -48,8 +50,13 @@ fn main() {
     }
     cpp.compile("fullm_cpu");
 
-    // Apple GPUs: Inkling 2's experts on Metal (csrc/exec/metal), Objective-C++
+    // Apple GPUs: Inkling 2's steps on Metal (csrc/exec/metal), Objective-C++. Metal compiles its
+    // kernels from source at run time: ink2_kernels.inc goes in as a string literal.
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+        let kernels = std::fs::read_to_string(csrc.join("exec/ink2_kernels.inc")).expect("ink2_kernels.inc");
+        assert!(!kernels.contains(")MSL\""), "ink2_kernels.inc holds the literal's delimiter");
+        std::fs::write(out_dir.join("ink2_kernels_msl.h"), format!("R\"MSL({kernels})MSL\"\n")).expect("ink2_kernels_msl.h");
         let mut mm = cc::Build::new();
         mm.cpp(true)
             .std("c++17")
@@ -57,6 +64,7 @@ fn main() {
             .include(csrc.join("include"))
             .include(csrc.join("exec"))
             .include(csrc.join("exec/metal"))
+            .include(&out_dir)
             .file(csrc.join("exec/metal/ink2_metal.mm"))
             .flag("-fobjc-arc")
             .warnings(true);
@@ -184,7 +192,7 @@ fn build_cuda(csrc: &Path, cutlass: bool) {
     // link order: callers before callees (the backend calls the CUTLASS and FA3 libraries; the
     // selftest and the C ABI helpers call the backend)
     let rank = |p: &Path| match p.file_stem().and_then(|s| s.to_str()) {
-        Some("cutlass_ops") | Some("int4_gemm") => 2,
+        Some("cutlass_ops") | Some("int4_gemm") | Some("thin8") => 2,
         Some("fa3_mla") => 3, // calls fa3_attention's scheduler metadata kernel
         Some("fa3_attention") => 4,
         Some("cuda_backend") => 1,
@@ -213,7 +221,7 @@ fn build_cuda(csrc: &Path, cutlass: bool) {
             .map(|f| {
                 let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 let fa3 = matches!(stem, "fa3_attention" | "fa3_mla");
-                let b = base(fa3, matches!(stem, "fa3_attention" | "fa3_mla" | "cutlass_ops" | "int4_gemm"));
+                let b = base(fa3, matches!(stem, "fa3_attention" | "fa3_mla" | "cutlass_ops" | "int4_gemm" | "thin8"));
                 let (cache, out, nvcc_version, include_dirs, cutlass_id) =
                     (&cache, &out, &nvcc_version, &include_dirs, &cutlass_id);
                 sc.spawn(move || {

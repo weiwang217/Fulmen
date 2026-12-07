@@ -36,12 +36,7 @@
 #include "exec_common.h"
 #include "fullm_kernels.h"
 #include "threadpool.h"
-#if defined(__APPLE__)
-#include "metal/ink2_metal.h"
-#define INK2_METAL 1
-#else
-#define INK2_METAL 0
-#endif
+#include "ink2_gpu.h"
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -242,32 +237,43 @@ public:
             d.loop_start % d.block || d.loop_end % d.block || d.passes < 1 || d.conv_k < 2)
             throw std::runtime_error("inkling2: loop, block or kernel out of range");
         if (d.full_hq % d.full_hk || d.swa_hq % d.swa_hk) throw std::runtime_error("inkling2: heads per kv head");
-        b_ = make_backend(backend_name(o.backend_name, o.backend), o.device, o.cpu_threads);
+        // The host's paths (loading, embeddings, the CPU steps) run on a host backend; with
+        // --backend cuda the steps run on the GPU (below) and the host backend is the CPU's.
+        const std::string bname = backend_name(o.backend_name, o.backend);
+        const bool cuda = bname == "cuda";
+        b_ = make_backend(cuda ? "cpu" : bname, cuda ? 0 : o.device, o.cpu_threads);
         if (!b_->on_host())
-            throw std::runtime_error(std::string("inkling2_loop runs on host backends only so far (not ") + b_->name() + ")");
+            throw std::runtime_error(std::string("inkling2_loop's host paths need a host backend (not ") + b_->name() + ")");
         b_->set_exact_activations(true);
         pool_ = std::make_unique<ThreadPool>(o.cpu_threads);
         n_loop_ = d.loop_end - d.loop_start;
         visits_ = d.n_layers + (d.passes - 1) * n_loop_;
-#if INK2_METAL
-        // The steps on the Mac's GPU (metal/ink2_metal.h). FULLM_INK2_METAL=0: the CPU path below;
-        // FULLM_INK2_METAL_F32=1: f32 where the GPU holds activations as half (the oracle's checks).
-        const char *me = std::getenv("FULLM_INK2_METAL");
-        if (!(me && *me == '0')) {
-            std::string why;
-            metal_ = ink2_metal_create(gpu_f32_, o.kv_dtype == SK_DT_F32, why);
-            kv_half_ = metal_ && o.kv_dtype != SK_DT_F32;
-            if (!metal_) std::fprintf(stderr, "fullm: inkling2 stays on the CPU (%s)\n", why.c_str());
+        // The steps on a GPU (ink2_gpu.h): CUDA with --backend cuda, else the Mac's.
+        // FULLM_INK2_METAL=0: the CPU path below; FULLM_INK2_METAL_F32=1: f32 where Metal holds
+        // activations as half (the oracle's checks); FULLM_INK2_DEVICE=emu: the GPU path's
+        // kernels on the host's threads (the tests' device where there is no GPU).
+        const char *me = std::getenv("FULLM_INK2_METAL"), *dv = std::getenv("FULLM_INK2_DEVICE");
+        std::string why;
+        if (dv && std::string(dv) == "emu") {
+            dev_.reset(ink2_emu_create(o.cpu_threads, why));
+        } else if (cuda) {
+            dev_.reset(ink2_cuda_create(o.device, o.kv_dtype == SK_DT_F32, why));
+            if (!dev_) throw std::runtime_error("inkling2 on CUDA: " + why);
+        } else if (!(me && *me == '0')) {
+            dev_.reset(ink2_metal_create(gpu_f32_, o.kv_dtype == SK_DT_F32, why));
+            if (!dev_ && !why.empty()) std::fprintf(stderr, "fullm: inkling2 stays on the CPU (%s)\n", why.c_str());
         }
-#endif
+        kv_half_ = dev_ && dev_->kvsz == 2;
     }
 
     ~Ink2Exec() {
         for (void *p : owned_) b_->release(p);
         sample_scratch_.release(b_.get());
-#if INK2_METAL
-        if (metal_) ink2_metal_destroy(metal_);  // with it the memory it handed out
-#endif
+        if (dev_ && dev_->sampler()) {
+            dev_scratch_.release(dev_->sampler());
+            dev_ids_.release(dev_->sampler()), dev_sample_.release(dev_->sampler());
+        }
+        dev_.reset();  // with it the memory it handed out
     }
 
     // ------------------------------------------------------------------ loading
@@ -316,11 +322,8 @@ public:
             throw std::runtime_error("set_ink2_experts: widths must be whole scale blocks");
         if (xs_.empty()) xs_.resize(size_t(d_.n_layers));
         xs_[size_t(layer)] = {XStack{fmt, w13, s13, f13, 2 * I, H}, XStack{fmt, w2, s2, f2, H, I}};
-#if INK2_METAL
-        if (metal_ && (nv || mx) &&
-            !ink2_metal_add_layer(metal_, layer, fmt, d_.n_experts, int(H), int(I), w13, s13, f13, w2, s2, f2))
-            std::fprintf(stderr, "fullm: layer %d's experts could not be mapped for the GPU\n", layer);
-#endif
+        if (dev_ && (nv || mx) && !dev_->add_layer(layer, fmt, d_.n_experts, int(H), int(I), w13, s13, f13, w2, s2, f2))
+            std::fprintf(stderr, "fullm: layer %d's experts could not be given to the GPU\n", layer);
         const size_t per = nv ? 1 : mx ? 2 : 4;  // half-bytes a value
         expert_bytes_ += size_t(d_.n_experts) * size_t(3 * I * H) * per / 2;
     }
@@ -360,6 +363,10 @@ public:
         if (!embed_.data || embed_.rows != d_.vocab || embed_.cols != H) missing.push_back("embed");
         lm_head_ = M("lm_head", d_.out_vocab, H);
         embed_norm_ = V("embed_norm", H);
+        // the host's own copy for the embeddings it normalises every step: a host read of the device
+        // memory would move its pages (and its neighbours', the vectors the GPU reads) to the host and
+        // back (CUDA: ~4 page faults a step in the kernels that read them)
+        if (embed_norm_) embed_norm_host_.assign(embed_norm_, embed_norm_ + H), embed_norm_ = embed_norm_host_.data();
         final_norm_ = V("final_norm", H);
         out_query_ = V("out_query", H);
         msg_queries_ = V("msg_queries", n_loop_ * 4 * H);
@@ -431,12 +438,12 @@ public:
             const size_t eb = kv_half_ ? 2 : 4;
             kpool_.push_back(static_cast<float *>(alloc(n * eb)));
             vpool_.push_back(static_cast<float *>(alloc(n * eb)));
-            std::memset(kpool_.back(), 0, n * eb), std::memset(vpool_.back(), 0, n * eb);
+            if (!dev_) std::memset(kpool_.back(), 0, n * eb), std::memset(vpool_.back(), 0, n * eb);  // (a device's memory is zeroed)
             kv_bytes_ += 2 * n * eb;
         }
         conv_n_ = size_t(o_.n_slots) * vis_off_.back();
         conv_ = static_cast<float *>(alloc(conv_n_ * 4));
-        std::memset(conv_, 0, conv_n_ * 4);
+        if (!dev_) std::memset(conv_, 0, conv_n_ * 4);
         // what a rejected draft needs (drop_tail): per history, the last kUndo + K - 1 rows of [history, step]
         undo_stride_ = size_t(vis_off_.back()) / size_t(K - 1) * size_t(K - 1 + kUndo);
         undo_ = static_cast<float *>(alloc(size_t(o_.n_slots) * undo_stride_ * 4));
@@ -487,7 +494,6 @@ public:
     void ink2_draft(int32_t n, const int32_t *slots, const int32_t *next, const int32_t *pos, const int32_t *page_table, int32_t k,
                     int32_t *out, float *conf) override {
         if (!mtp_on_) throw std::runtime_error("no draft head");
-#if INK2_METAL
         const int64_t H = d_.hidden;
         std::vector<int32_t> rows(static_cast<size_t>(n));
         Rows emb(size_t(n) * size_t(H));
@@ -501,11 +507,8 @@ public:
         }
         emb = rms(emb, embed_norm_);
         std::string why;
-        if (!ink2_metal_draft(metal_, n, slots, pos, rows.data(), next, emb.data(), page_table, k, out, conf, why))
-            throw std::runtime_error("inkling2 draft head on Metal: " + why);
-#else
-        (void)n, (void)slots, (void)next, (void)pos, (void)page_table, (void)k, (void)out, (void)conf;
-#endif
+        if (!dev_->draft(n, slots, pos, rows.data(), next, emb.data(), page_table, k, out, conf, why))
+            throw std::runtime_error("inkling2: the draft head on the GPU: " + why);
     }
 
     void page_state_enable() override {
@@ -517,7 +520,9 @@ public:
     void page_state_load(int32_t slot, int32_t page) override {
         check_slot(slot);
         if (!tails_ || page < 0 || page >= o_.n_pages) throw std::runtime_error("page_state_load: no state for the page");
-        std::memcpy(conv_ + size_t(slot) * vis_off_.back(), tails_ + size_t(page) * vis_off_.back(), slot_bytes());
+        const uint64_t t[3] = {uint64_t(slot) * uint64_t(vis_off_.back()), uint64_t(page) * uint64_t(vis_off_.back()), uint64_t(vis_off_.back())};
+        if (!dev_ || !dev_->copy_floats(conv_, tails_, t, 1))
+            std::memcpy(conv_ + size_t(slot) * vis_off_.back(), tails_ + size_t(page) * vis_off_.back(), slot_bytes());
         last_n_[size_t(slot)] = 0;
     }
 
@@ -531,12 +536,18 @@ public:
             throw std::runtime_error("drop_tail: " + std::to_string(dropped) + " rows of a segment of " + std::to_string(n) +
                                      " (at most " + std::to_string(kUndo) + ", and not all)");
         const int64_t m = std::min<int64_t>(n, kUndo) + K1, from = (n - dropped) - (n + K1 - m);  // the first kept-history row in the saved rows
+        std::vector<uint64_t> t;  // (to, from, floats) in conv_ and undo_
         for (int v = 0; v < visits_; ++v) {
             const ILayer &L = layers_[size_t(layer_of(v))];
             const int64_t Ck = L.hk * L.d, width[4] = {Ck, Ck, H, H};
-            for (int w = 0; w < 4; ++w)
-                std::memcpy(conv_state(slot, v, w, Ck), undo_state(slot, v, w, Ck) + from * width[w], size_t(K1 * width[w]) * 4);
+            for (int w = 0; w < 4; ++w) {
+                t.push_back(uint64_t(conv_state(slot, v, w, Ck) - conv_));
+                t.push_back(uint64_t(undo_state(slot, v, w, Ck) + from * width[w] - undo_));
+                t.push_back(uint64_t(K1 * width[w]));
+            }
         }
+        if (!dev_ || !dev_->copy_floats(conv_, undo_, t.data(), int(t.size() / 3)))
+            for (size_t i = 0; i < t.size(); i += 3) std::memcpy(conv_ + t[i], undo_ + t[i + 1], size_t(t[i + 2]) * 4);
         last_kept_[size_t(slot)] = int32_t(n - dropped);
         last_n_[size_t(slot)] = 0;
     }
@@ -551,13 +562,11 @@ public:
         if (w8_dense_ || w8_head_)
             os << ", int8 with a scale per row: " << (w8_dense_ ? "the layers' projections" : "") << (w8_dense_ && w8_head_ ? ", " : "")
                << (w8_head_ ? "the lm_head" : "");
-        if (mtp_on_) os << ", draft head (" << mtp_.n_layers << " layers, blocks of " << mtp_.block << ")";
+        if (mtp_on_) os << ", draft head (" << mtp_.n_layers << " layers, blocks of " << mtp_.block << (w8_dense_ ? ", int8 projections" : "") << ")";
         if (tails_)
             os << ", prefix cache: the histories kept by page (" << double(vis_off_.back()) * 4 / 1e6 << " MB a page, "
                << double(o_.n_pages) * double(vis_off_.back()) * 4 / 1e9 << " GB when every page is filled)";
-#if INK2_METAL
-        if (gpu_) os << ", steps on " << ink2_metal_device(metal_) << " (Metal" << (gpu_f32_ ? ", f32 activations" : "") << ")";
-#endif
+        if (gpu_) os << ", steps on " << dev_->device() << (dev_->asz == 4 ? ", f32 activations" : "");
         desc_ = os.str();
         return desc_.c_str();
     }
@@ -579,21 +588,36 @@ public:
         const int64_t N = pl.n_tokens, R = pl.n_rows, H = d_.hidden;
         for (int i = 0; i < pl.n_reset; ++i) {
             float *c = conv_ + size_t(pl.reset_slots[i]) * vis_off_.back();
-            std::fill(c, c + vis_off_.back(), 0.0f);
+            if (!dev_ || !dev_->zero_bytes(c, size_t(vis_off_.back()) * 4)) std::fill(c, c + vis_off_.back(), 0.0f);
         }
-        // the embeddings, normalised
-        Rows h(size_t(N * H));
-        rows_for(N, [&](int64_t r) { embed_row(pl.tokens[r], h.data() + r * H); }, H);
-        h = rms(h, embed_norm_);
-#if INK2_METAL
+        // the embeddings, normalised (by the device where it makes them)
+        const bool dev_emb = gpu_ && dev_->embeds();
+        Rows h;
+        if (!dev_emb) {
+            h.resize(size_t(N * H));
+            rows_for(N, [&](int64_t r) { embed_row(pl.tokens[r], h.data() + r * H); }, H);
+            h = rms(h, embed_norm_);
+        }
         if (gpu_) {
-            // the whole step on the GPU (logits softcapped there)
+            // the whole step on the GPU (logits softcapped there); the tokens drawn there too where
+            // the device has a sampler (the logits then stay on it: 0.8 MB a row not copied)
             std::string why;
-            if (!ink2_metal_step(metal_, pl, h.data(), logits_.data(), why)) throw std::runtime_error("inkling2 on Metal: " + why);
+            const bool on_dev = tokens_out && dev_->sampler();
+            if (!dev_->step(pl, dev_emb ? nullptr : h.data(), on_dev ? nullptr : logits_.data(), why))
+                throw std::runtime_error("inkling2 on the GPU: " + why);
+            if (on_dev && dev_->dev_logits) {
+                Backend *db = dev_->sampler();
+                auto *dids = static_cast<int32_t *>(dev_ids_.ensure(db, (size_t(o_.max_rows) + 1) * 4));
+                auto *dsam = static_cast<SampleRow *>(dev_sample_.ensure(db, size_t(o_.max_rows) * sizeof(SampleRow)));
+                step_tokens(db, dev_->dev_logits, pl.n_rows, d_.out_vocab, sample, io, dids, dsam, dev_scratch_, hids_.data(),
+                            tokens_out);
+                finish(pl, nullptr, st, nullptr, nullptr, nullptr, t0);
+                return;
+            }
+            if (on_dev) throw std::runtime_error("inkling2 on the GPU: a sampler without the logits' address");
             finish(pl, logits_out, st, tokens_out, sample, io, t0);
             return;
         }
-#endif
         std::vector<Rows> blocks;
         run_layers(0, d_.loop_start, 0, h, blocks, nullptr, nullptr);
         const Rows pre_h = h;
@@ -631,7 +655,7 @@ private:
         if (tokens_out) {
             step_tokens(b_.get(), logits_.data(), R, V, sample, io, ids_.data(), sample_.data(), sample_scratch_, hids_.data(),
                         tokens_out);
-        } else {
+        } else if (logits_out) {
             std::memcpy(logits_out, logits_.data(), size_t(R * V) * 4);
         }
         if (st) {
@@ -639,15 +663,13 @@ private:
             st->ms_total = ms_since(t0);
             st->ms_experts = ms_experts_;
         }
-#if INK2_METAL
         if (prof_ && gpu_) {
             double g, w;
             int64_t n;
-            ink2_metal_last(metal_, &g, &w, &n);
+            dev_->last(&g, &w, &n);
             std::fprintf(stderr, "ink2 step: %d rows, %.1f ms: GPU %.1f ms in %lld dispatches (encode + wait %.1f)\n", pl.n_tokens,
                          ms_since(t0), g, static_cast<long long>(n), w);
         }
-#endif
         if (prof_ && !gpu_) {
             std::fprintf(stderr, "ink2 step: %d rows, %.1f ms: experts nvfp4 %.1f, mxfp8/bf16 %.1f, attention %.1f, rest %.1f (GEMMs in all: %.1f)\n",
                          pl.n_tokens, ms_since(t0), ms_nv_, ms_mx_, ms_attn_, ms_since(t0) - ms_nv_ - ms_mx_ - ms_attn_, ms_gemm_);
@@ -674,21 +696,18 @@ private:
 
     // host memory: the GPU's (it sees it in place) when there is one
     void *alloc(size_t bytes) {
-#if INK2_METAL
-        if (metal_) {
-            if (void *p = ink2_metal_alloc(metal_, bytes)) return p;
+        if (dev_) {
+            if (void *p = dev_->alloc(bytes)) return p;
             throw std::runtime_error("inkling2: no memory for the GPU");
         }
-#endif
         void *p = b_->alloc(bytes);
         owned_.push_back(p);
         return p;
     }
 
-#if INK2_METAL
     // The draft head's tensors for the GPU, its context pools, and the recurrent head's output
     // folded through the model's head: lm_head (h + hidden_out z) = lm_head h + fold z + fold_b.
-    bool setup_mtp(Ink2MetalMtp &T, std::string &why) {
+    bool setup_mtp(Ink2GpuMtp &T, std::string &why) {
         const sk_ink2_mtp &c = mtp_;
         const int64_t H = d_.hidden, Cq = int64_t(c.hq) * c.d, Ck = int64_t(c.hk) * c.d, R = c.rank, V = d_.out_vocab;
         bool ok = true;
@@ -714,7 +733,7 @@ private:
         for (int i = 0; i < 4; ++i) T.taps[i] = c.taps[i];
         for (int i = 0; i < c.n_layers; ++i) {
             const std::string p = "mtp.L" + std::to_string(i) + ".";
-            Ink2MetalMtpLayer L;
+            Ink2GpuMtpLayer L;
             L.local = c.local[i] != 0;
             L.q = M(p + "q", Cq, H), L.k = M(p + "k", Ck, H), L.v = M(p + "v", Ck, H), L.k_ctx = M(p + "k_ctx", Ck, H);
             L.v_ctx = M(p + "v_ctx", Ck, H), L.o = M(p + "o", H, Cq), L.gate = M(p + "gate", c.inter, H), L.up = M(p + "up", c.inter, H);
@@ -771,15 +790,13 @@ private:
         T.on = true;
         return true;
     }
-#endif
 
     void setup_gpu() {
-#if INK2_METAL
-        if (!metal_) return;
-        Ink2MetalModel M;
+        if (!dev_) return;
+        Ink2GpuModel M;
         M.d = d_, M.o = o_;
         for (const ILayer &L : layers_) {
-            Ink2MetalLayer G;
+            Ink2GpuLayer G;
             G.sliding = L.sliding, G.loop = L.loop, G.hq = int(L.hq), G.hk = int(L.hk), G.d = int(L.d), G.extent = int(L.extent);
             G.q = L.q.data, G.k = L.k.data, G.v = L.v.data, G.o = L.o.data, G.og = L.og.data, G.sink = L.sink.data, G.rel = L.rel.data;
             G.router = L.router.data, G.k_wp = L.k_wp.data, G.v_wp = L.v_wp.data;
@@ -796,15 +813,26 @@ private:
         M.undo = undo_, M.undo_stride = int64_t(undo_stride_), M.undo_rows = kUndo;
         M.tails = tails_;
         M.w8_dense = w8_dense_, M.w8_head = w8_head_;
+        // the embedding table on the device too where it makes the step's embeddings (embnorm): the
+        // host's gather of a prompt chunk's rows, their norm and their copy were ~56 ms of a 6801-token
+        // step, the device idle meanwhile (the host's table stays: the draft head's next tokens)
+        void *emb = nullptr;
+        if (dev_->has("embnorm") && embed_.data && embed_norm_ && (embed_.fmt == WFmt::BF16 || embed_.fmt == WFmt::F32)) {
+            const size_t bytes = size_t(embed_.rows) * size_t(embed_.cols) * (embed_.fmt == WFmt::F32 ? 4 : 2);
+            if ((emb = dev_->alloc(bytes))) {
+                b_->upload(emb, embed_.data, bytes);
+                M.embed = emb, M.embed_f32 = embed_.fmt == WFmt::F32, M.embed_norm = embed_norm_;
+            }
+        }
         std::string head_why;
         if (mtp_set_ && !setup_mtp(M.mtp, head_why)) std::fprintf(stderr, "fullm: inkling2's draft head is not used (%s)\n", head_why.c_str());
         bool bf16 = lm_head_.fmt == WFmt::BF16;
         for (auto &kv : mats_) bf16 = bf16 && kv.second.fmt == WFmt::BF16;
         std::string why = "a dense matrix is not bf16";
-        gpu_ = bf16 && ink2_metal_setup(metal_, M, why);
+        gpu_ = bf16 && dev_->setup(M, why);
+        if (!gpu_ && emb) dev_->release(emb);
         mtp_on_ = gpu_ && M.mtp.on;
         if (!gpu_) std::fprintf(stderr, "fullm: inkling2 stays on the CPU (%s)\n", why.c_str());
-#endif
     }
 
 
@@ -1323,6 +1351,7 @@ private:
     std::vector<std::pair<XStack, XStack>> xs_;
     Weight embed_, lm_head_;
     const float *embed_norm_ = nullptr, *final_norm_ = nullptr, *out_query_ = nullptr, *msg_queries_ = nullptr;
+    std::vector<float> embed_norm_host_;
     std::vector<ILayer> layers_;
     std::vector<int64_t> vis_off_;               // each visit's convolution histories within a slot (floats)
     std::vector<float *> kpool_, vpool_;  // [visit]
@@ -1342,14 +1371,15 @@ private:
     std::vector<int32_t> ids_, hids_;
     std::vector<SampleRow> sample_;
     SampleScratch sample_scratch_;
+    // the device sampler's buffers (Ink2Gpu::sampler)
+    SampleScratch dev_scratch_;
+    DevBuf dev_ids_, dev_sample_;
     const sk_step_plan *pl_ = nullptr;
     size_t weight_bytes_ = 0, expert_bytes_ = 0, kv_bytes_ = 0;
-#if INK2_METAL
-    Ink2Metal *metal_ = nullptr;
+    std::unique_ptr<Ink2Gpu> dev_;  // the steps' device, or none (the CPU path)
     bool w8_dense_ = false, w8_head_ = false;  // int8 matrices on the GPU path (ink2_int8)
     bool gpu_ = false;      // steps run on it
     bool kv_half_ = false;  // the pools hold half (the GPU path only)
-#endif
     double ms_experts_ = 0, ms_nv_ = 0, ms_mx_ = 0, ms_attn_ = 0, ms_gemm_ = 0;
     double ms_ph_[6] = {0, 0, 0, 0, 0, 0};  // attention's phases (FULLM_INK2_PROF)
     const bool prof_ = std::getenv("FULLM_INK2_PROF") != nullptr;

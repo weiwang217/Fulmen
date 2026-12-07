@@ -1576,7 +1576,7 @@ pub fn kbench(device: i32, spec: &str) -> (i32, String) {
 
 /// CUDA ops vs CPU ops on random inputs: (failures or -1 if no CUDA, report).
 pub fn selftest(device: i32) -> (i32, String) {
-    let mut buf = vec![0 as c_char; 64 * 1024];
+    let mut buf = vec![0 as c_char; 256 * 1024];
     let rc = unsafe { sk_exec_selftest(device, buf.as_mut_ptr(), buf.len() as i32) };
     (rc, err_string(&buf))
 }

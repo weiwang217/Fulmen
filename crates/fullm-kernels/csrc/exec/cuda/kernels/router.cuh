@@ -15,9 +15,12 @@ namespace {
 // of kGeRows pairs; exps = meta + 2 ([slots]); start = exps + slots ([slots + 1]): expert u's
 // pairs are plist[start[u] .. start[u+1]); pass q is expert pass_u[q]'s pairs from
 // plist[pass_b[q]] (pass_u, pass_b: [maxp] each, then plist [pairs]); inv [pairs] is the
-// inverse of plist (-1 for a pair of a non-resident expert). Pair order within an expert
-// affects no result.
+// inverse of plist (-1 for a pair of a non-resident expert). Then the tile passes: their count,
+// and tile pass t is expert tpass_e[t]'s (its index in the table, not the list) tpass_m[t] pairs
+// from plist[tpass_b[t]], at most kTcPass of them (the fused expert kernel's items: tpass_e,
+// tpass_b, tpass_m [maxt] each). Pair order within an expert affects no result.
 constexpr int kGeRows = 128;  // pairs per pass: the M tile of the prefill expert GEMM
+constexpr int kTcPass = 16;   // pairs per tile pass: the expert tiles' M
 struct MoeLists {
     int32_t *meta;
     int slots, maxp, pairs;
@@ -27,47 +30,69 @@ struct MoeLists {
     __host__ __device__ int32_t *pass_b() const { return meta + 3 + 2 * slots + maxp; }
     __host__ __device__ int32_t *plist() const { return meta + 3 + 2 * slots + 2 * maxp; }
     __host__ __device__ int32_t *inv() const { return meta + 3 + 2 * slots + 2 * maxp + pairs; }
+    __host__ __device__ int32_t *tpasses() const { return meta + 3 + 2 * slots + 2 * maxp + 2 * pairs; }
+    __host__ __device__ int maxt() const { return slots + (pairs + kTcPass - 1) / kTcPass; }
+    __host__ __device__ int32_t *tpass_e() const { return tpasses() + 1; }
+    __host__ __device__ int32_t *tpass_b() const { return tpasses() + 1 + maxt(); }
+    __host__ __device__ int32_t *tpass_m() const { return tpasses() + 1 + 2 * maxt(); }
     static int64_t maxp_for(int64_t slots, int64_t pairs) { return slots + (pairs + kGeRows - 1) / kGeRows; }
-    static int64_t ints(int64_t slots, int64_t pairs) { return 3 + 2 * slots + 2 * maxp_for(slots, pairs) + 2 * pairs; }
+    static int64_t maxt_for(int64_t slots, int64_t pairs) { return slots + (pairs + kTcPass - 1) / kTcPass; }
+    static int64_t ints(int64_t slots, int64_t pairs) {
+        return 4 + 2 * slots + 2 * maxp_for(slots, pairs) + 2 * pairs + 3 * maxt_for(slots, pairs);
+    }
 };
 
-// Exclusive scan of three per-thread counters over the block, and their totals: warp shuffles,
+// Exclusive scan of four per-thread counters over the block, and their totals: warp shuffles,
 // then one warp over the warp sums; two barriers (the Hillis-Steele form took 2 log2(blockDim)).
-// wt: 33 int3 of shared memory; blockDim a multiple of 32.
-__device__ __forceinline__ int3 block_exscan3(int3 v, int3 *wt, int3 &total) {
+// wt: kScanInts ints of shared memory; blockDim a multiple of 32.
+constexpr int kScanInts = 33 * 4;
+__device__ __forceinline__ void block_exscan4(const int (&v)[4], int *wt, int (&ex)[4], int (&total)[4]) {
     const unsigned full = 0xffffffffu;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = static_cast<int>(blockDim.x >> 5);
-    int3 inc = v;
+    int inc[4] = {v[0], v[1], v[2], v[3]};
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int a = __shfl_up_sync(full, inc.x, o), b = __shfl_up_sync(full, inc.y, o), c = __shfl_up_sync(full, inc.z, o);
-        if (lane >= o) inc.x += a, inc.y += b, inc.z += c;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int a = __shfl_up_sync(full, inc[c], o);
+            if (lane >= o) inc[c] += a;
+        }
     }
-    if (lane == 31) wt[warp] = inc;
+    if (lane == 31) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) wt[4 * warp + c] = inc[c];
+    }
     __syncthreads();
     if (warp == 0) {
-        const int3 t = lane < nw ? wt[lane] : make_int3(0, 0, 0);
-        int3 ti = t;
+        int t[4], ti[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) t[c] = lane < nw ? wt[4 * lane + c] : 0, ti[c] = t[c];
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int a = __shfl_up_sync(full, ti.x, o), b = __shfl_up_sync(full, ti.y, o), c = __shfl_up_sync(full, ti.z, o);
-            if (lane >= o) ti.x += a, ti.y += b, ti.z += c;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int a = __shfl_up_sync(full, ti[c], o);
+                if (lane >= o) ti[c] += a;
+            }
         }
-        if (lane < nw) wt[lane] = make_int3(ti.x - t.x, ti.y - t.y, ti.z - t.z);  // each warp's offset
-        if (lane == 31) wt[32] = ti;  // the lanes past nw added zeros: the totals
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (lane < nw) wt[4 * lane + c] = ti[c] - t[c];  // each warp's offset
+            if (lane == 31) wt[128 + c] = ti[c];             // the lanes past nw added zeros: the totals
+        }
     }
     __syncthreads();
-    const int3 off = wt[warp];
-    total = wt[32];
-    return make_int3(off.x + inc.x - v.x, off.y + inc.y - v.y, off.z + inc.z - v.z);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) total[c] = wt[128 + c], ex[c] = wt[4 * warp + c] + inc[c] - v[c];
 }
 
 // The routing lists of npairs pairs (see MoeLists), built by the calling block, all its threads:
-// cnt and pos are [E] ints of shared memory, wt 33 int3. Per expert, its pairs' slots in plist
-// (their order within an expert follows the atomics and affects no result).
+// cnt and pos are [E] ints of shared memory, wt kScanInts ints. Per expert, its pairs' slots in
+// plist (their order within an expert follows the atomics and affects no result).
 __device__ void moe_build_lists(MoeLists L, const int32_t *idx, int64_t npairs, const Backend::ExpertW *table, int E,
-                                int32_t *cnt, int32_t *pos, int3 *wt) {
+                                int32_t *cnt, int32_t *pos, int *wt) {
     int32_t *exps = L.exps(), *start = L.start(), *pu = L.pass_u(), *pb = L.pass_b(), *plist = L.plist(), *inv = L.inv();
+    int32_t *te = L.tpass_e(), *tb = L.tpass_b(), *tm = L.tpass_m();
     for (int e = threadIdx.x; e < E; e += blockDim.x) cnt[e] = 0;
     for (int64_t p = threadIdx.x; p < npairs; p += blockDim.x) inv[p] = -1;
     __syncthreads();
@@ -76,28 +101,31 @@ __device__ void moe_build_lists(MoeLists L, const int32_t *idx, int64_t npairs, 
         if (table[e].w1.data) atomicAdd(&cnt[e], 1);
     }
     __syncthreads();
-    // each thread's run of experts: its pairs, used experts and passes, scanned over the block,
-    // then the run is filled in
+    // each thread's run of experts: its pairs, used experts, passes and tile passes, scanned over
+    // the block, then the run is filled in
     const int per = (E + static_cast<int>(blockDim.x) - 1) / static_cast<int>(blockDim.x), e0 = threadIdx.x * per,
               e1 = min(E, e0 + per);
-    int32_t c = 0, n = 0, nq = 0;
-    for (int e = e0; e < e1; ++e) c += cnt[e], n += cnt[e] > 0, nq += (cnt[e] + kGeRows - 1) / kGeRows;
-    int3 tot;
-    const int3 ex = block_exscan3(make_int3(c, n, nq), wt, tot);
-    int32_t o = ex.x, u = ex.y, q = ex.z;
+    int v[4] = {0, 0, 0, 0};
+    for (int e = e0; e < e1; ++e)
+        v[0] += cnt[e], v[1] += cnt[e] > 0, v[2] += (cnt[e] + kGeRows - 1) / kGeRows, v[3] += (cnt[e] + kTcPass - 1) / kTcPass;
+    int ex[4], tot[4];
+    block_exscan4(v, wt, ex, tot);
+    int32_t o = ex[0], u = ex[1], q = ex[2], t = ex[3];
     for (int e = e0; e < e1; ++e) {
         pos[e] = o;
         if (cnt[e]) {
             exps[u] = e, start[u] = o;
             for (int32_t j = 0; j < cnt[e]; j += kGeRows) pu[q] = u, pb[q] = o + j, ++q;
+            for (int32_t j = 0; j < cnt[e]; j += kTcPass) te[t] = e, tb[t] = o + j, tm[t] = min(kTcPass, cnt[e] - j), ++t;
             ++u;
         }
         o += cnt[e];
     }
     if (threadIdx.x == 0) {
-        start[tot.y] = tot.x;
-        L.meta[0] = tot.y;
-        L.meta[1] = tot.z;
+        start[tot[1]] = tot[0];
+        L.meta[0] = tot[1];
+        L.meta[1] = tot[2];
+        *L.tpasses() = tot[3];
     }
     __syncthreads();
     for (int64_t p = threadIdx.x; p < npairs; p += blockDim.x) {
@@ -115,7 +143,7 @@ constexpr int kRouterRegs = 16;      // the fused router's top-k keeps up to 16 
 __global__ void __launch_bounds__(kRouteThreads)
     moe_route_kernel(MoeLists L, const int32_t *idx, int64_t npairs, const Backend::ExpertW *table, int E) {
     __shared__ int32_t cnt[1024], pos[1024];
-    __shared__ int3 wt[33];
+    __shared__ int wt[kScanInts];
     pdl_wait();
     pdl_trigger();
     moe_build_lists(L, idx, npairs, table, E, cnt, pos, wt);
@@ -268,7 +296,7 @@ __global__ void __launch_bounds__(kTcWarps * 32, 2)
     if (L.meta) {  // the picks above are this block's writes: visible to it after the barrier
         __syncthreads();
         auto *cnt = reinterpret_cast<int32_t *>(tc_smem);  // the selection's buffers are done with
-        moe_build_lists(L, idx, static_cast<int64_t>(N) * k, table, E, cnt, cnt + E, reinterpret_cast<int3 *>(cnt + 2 * E));
+        moe_build_lists(L, idx, static_cast<int64_t>(N) * k, table, E, cnt, cnt + E, cnt + 2 * E);
     }
 }
 

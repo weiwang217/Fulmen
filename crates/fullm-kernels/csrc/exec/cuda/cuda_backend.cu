@@ -94,7 +94,11 @@ public:
         }
         g_pdl = kt_.pdl;
         const int tc = static_cast<int>(kTcSmem);
-        for (auto *k : {(const void *)tc_gemv_kernel<1, false, false>, (const void *)tc_gemv_kernel<1, true, false>,
+        for (auto *k : {(const void *)tc_gemv_kernel<7, false, false>, (const void *)tc_gemv_kernel<7, true, false>,
+                        (const void *)tc_gemv_kernel<7, false, true>, (const void *)tc_gemv_kernel<7, true, true>,
+                        (const void *)tc_gemv_kernel<9, false, false>, (const void *)tc_gemv_kernel<9, true, false>,
+                        (const void *)tc_gemv_kernel<9, false, true>, (const void *)tc_gemv_kernel<9, true, true>,
+                        (const void *)tc_gemv_kernel<1, false, false>, (const void *)tc_gemv_kernel<1, true, false>,
                         (const void *)tc_gemv_kernel<2, false, false>, (const void *)tc_gemv_kernel<2, true, false>,
                         (const void *)tc_gemv_kernel<3, false, false>, (const void *)tc_gemv_kernel<3, true, false>,
                         (const void *)tc_gemv_kernel<1, false, true>, (const void *)tc_gemv_kernel<1, true, true>,
@@ -105,6 +109,7 @@ public:
                         (const void *)gemv_group_kernel<false, true, true>, (const void *)gemv_group_kernel<true, true, true>,
                         (const void *)tc_gemv_kernel<1, false, true, true>, (const void *)tc_gemv_kernel<1, true, true, true>,
                         (const void *)tc_gemv_kernel<3, false, true, false, true>, (const void *)tc_gemv_kernel<3, true, true, false, true>,
+                        (const void *)tc_gemv_kernel<9, false, false, false, true>, (const void *)tc_gemv_kernel<9, true, false, false, true>,
                         (const void *)gemv_group_kernel<false, true, false, true>, (const void *)gemv_group_kernel<true, true, false, true>,
                         (const void *)moe_tc_gateup_kernel<1, false, 1>, (const void *)moe_tc_gateup_kernel<2, false, 1>,
                         (const void *)moe_tc_gateup_kernel<3, false, 1>, (const void *)moe_tc_down_kernel<1, false, 1>,
@@ -133,10 +138,27 @@ public:
                         (const void *)moe_tc_fused_kernel<4, true, 1, true>, (const void *)moe_tc_fused_kernel<4, true, 2, true>,
                         (const void *)moe_tc_fused_kernel<5, true, 2, true>,
                         (const void *)moe_tc_gateup_kernel<5, true, 2, true>, (const void *)moe_tc_down_kernel<5, true, 2, true>,
+                        (const void *)moe_tc_fused_kernel<6, true, 1, true>, (const void *)moe_tc_fused_kernel<6, true, 2, true>,
+                        (const void *)moe_tc_gateup_kernel<6, true, 1, true>, (const void *)moe_tc_down_kernel<6, true, 1, true>,
+                        (const void *)moe_tc_gateup_kernel<6, true, 2, true>, (const void *)moe_tc_down_kernel<6, true, 2, true>,
+
                         (const void *)router_fused_kernel<false, false>, (const void *)router_fused_kernel<true, false>,
                         (const void *)router_fused_kernel<false, true>, (const void *)router_fused_kernel<true, true>,
                         (const void *)router_fused_kernel<false, true, true>, (const void *)router_fused_kernel<true, true, true>})
             SK_CUDA(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, tc), "tensor-core smem");
+        for (auto *k : {(const void *)tc_gemv_kernel<7, false, false, false, false, true>, (const void *)tc_gemv_kernel<7, true, false, false, false, true>,
+                        (const void *)tc_gemv_kernel<9, false, false, false, false, true>, (const void *)tc_gemv_kernel<9, true, false, false, false, true>,
+                        (const void *)gemv_group_kernel<false, false, false, false, true>, (const void *)gemv_group_kernel<true, false, false, false, true>})
+            SK_CUDA(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kTcSmem + kTcXsMax)),
+                    "tensor-core smem");
+        for (auto *k : {(const void *)moe_tc_fused_kernel<8, true, 2, true>, (const void *)moe_tc_gateup_kernel<8, true, 2, true>,
+                        (const void *)moe_tc_down_kernel<8, true, 2, true>})
+            SK_CUDA(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kTcSmemF4)),
+                    "tensor-core smem");
+        for (auto *k : {(const void *)moe_tc_fused_kernel<10, true, 2, true>, (const void *)moe_tc_gateup_kernel<10, true, 2, true>,
+                        (const void *)moe_tc_down_kernel<10, true, 2, true>})
+            SK_CUDA(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kTcSmemF8)),
+                    "tensor-core smem");
         // resident blocks per SM of the expert kernels: their persistent grids fill exactly that
         int occ = 0;
         SK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, moe_tc_gateup_kernel<1, true, 1>, kTcWarps * 32,
@@ -149,12 +171,24 @@ public:
         int occ_f = INT_MAX;
         for (auto *k : {(const void *)moe_tc_fused_kernel<1, true, 1>, (const void *)moe_tc_fused_kernel<1, false, 2>,
                         (const void *)moe_tc_fused_kernel<4, true, 2, true>, (const void *)moe_tc_fused_kernel<4, false, 1>,
-                        (const void *)moe_tc_fused_kernel<5, true, 2, true>}) {
+                        (const void *)moe_tc_fused_kernel<5, true, 2, true>, (const void *)moe_tc_fused_kernel<6, true, 1, true>,
+                        (const void *)moe_tc_fused_kernel<6, true, 2, true>}) {
             int o = 0;
             SK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, k, kTcWarps * 32, kTcSmem), "occupancy");
             occ_f = std::min(occ_f, o);
         }
         moe_fused_blocks_ = std::min(moe_blocks_, sm_count_ * occ_f);
+        {  // fp4's fused kernel: its larger shared memory
+            int o = 0;
+            SK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, moe_tc_fused_kernel<8, true, 2, true>, kTcWarps * 32,
+                                                                  kTcSmemF4),
+                    "occupancy");
+            moe_fused_blocks_f4_ = std::min(moe_fused_blocks_, sm_count_ * o);
+            SK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, moe_tc_fused_kernel<10, true, 2, true>, kTcWarps * 32,
+                                                                  kTcSmemF8),
+                    "occupancy");
+            moe_fused_blocks_f8_ = std::min(moe_fused_blocks_, sm_count_ * o);
+        }
         attn_blocks_ = tc_env("FULLM_ATTN_BLOCKS", 4 * sm_count_);
         i4gemm_ok_ = kt_.int4_gemm;
         for (auto *k : {(const void *)moe_gemm_kernel<true>, (const void *)moe_gemm_kernel<false>})
@@ -193,8 +227,8 @@ public:
         ge_blocks_ = sm_count_ * std::max(occ, 1);
         SK_CUDA(cudaMalloc(&router_count_, sizeof(unsigned)), "cudaMalloc");
         SK_CUDA(cudaMemset(router_count_, 0, sizeof(unsigned)), "cudaMemset");
-        SK_CUDA(cudaMalloc(&moe_done_, sizeof(unsigned) * 2 * kMoeMaxSlots), "cudaMalloc");
-        SK_CUDA(cudaMemset(moe_done_, 0, sizeof(unsigned) * 2 * kMoeMaxSlots), "cudaMemset");
+        SK_CUDA(cudaMalloc(&moe_done_, sizeof(unsigned) * 2 * kMoeMaxPasses), "cudaMalloc");
+        SK_CUDA(cudaMemset(moe_done_, 0, sizeof(unsigned) * 2 * kMoeMaxPasses), "cudaMemset");
         SK_CUDA(cudaMalloc(&attn_count_, sizeof(unsigned) * kAttnCounters), "cudaMalloc");
         SK_CUDA(cudaMemset(attn_count_, 0, sizeof(unsigned) * kAttnCounters), "cudaMemset");
     }
@@ -230,9 +264,9 @@ public:
         c.memory = MemKind::Discrete;
         c.graphs = true;
         c.async_copy = true;
-        c.dense_formats = fmt_bit(WFmt::F32) | fmt_bit(WFmt::BF16) | fmt_bit(WFmt::INT8) | fmt_bit(WFmt::FP8);  // fp8b and int4: resident experts only
+        c.dense_formats = fmt_bit(WFmt::F32) | fmt_bit(WFmt::BF16) | fmt_bit(WFmt::INT8) | fmt_bit(WFmt::FP8) | fmt_bit(WFmt::F16);  // fp8b and int4: resident experts only
         c.expert_formats = fmt_bit(WFmt::BF16) | fmt_bit(WFmt::INT8) | fmt_bit(WFmt::FP8) | fmt_bit(WFmt::FP8B) |
-                           fmt_bit(WFmt::INT4G);
+                           fmt_bit(WFmt::INT4G) | fmt_bit(WFmt::FP8G) | fmt_bit(WFmt::FP4G);
         c.kv_formats = kv_bit(DType::F32) | kv_bit(DType::BF16);
         if (bx_) {  // the fp8 caches' kernels take 16-bit activations
             c.kv_formats |= kv_bit(DType::FP8);
@@ -255,6 +289,10 @@ public:
     void set_kv_pages(int64_t n) override { kv_pages_ = n; }
     void set_expert_format(WFmt f) override { expert_fmt_ = f; }
     void set_exact_activations(bool exact) override { bx_ = !exact; }
+    bool set_half_int8(bool on) override {
+        i8h_ = on;
+        return true;
+    }
     void set_blas_min_rows(int64_t rows) override {
         if (!std::getenv("FULLM_BLAS_MIN_ROWS")) blas_min_rows_ = std::max<int64_t>(1, rows);
     }
@@ -268,7 +306,8 @@ public:
         twin_clear(y);
         if (ldy < w.rows) cuda_fail("gemm", "ldy < rows");
         if ((w.fmt == WFmt::INT8 || w.fmt == WFmt::FP8) && !w.scale) cuda_fail("gemm", "8-bit weight without scales");
-        if (w.fmt == WFmt::FP8B || w.fmt == WFmt::INT4G) cuda_fail("gemm", "fp8b and int4 are for resident experts only");
+        if (w.fmt == WFmt::FP8B || w.fmt == WFmt::INT4G || w.fmt == WFmt::FP8G || w.fmt == WFmt::FP4G || w.fmt == WFmt::FP8F)
+            cuda_fail("gemm", "fp8b, fp8g, fp4g and int4 are for resident experts only");
         bind();
         if (!blas_rows(w, M)) {
             const int m = static_cast<int>(M);
@@ -281,11 +320,18 @@ public:
                 case WFmt::BF16:
                     dispatch_gemv<1>(w, x, m, y, ldy, s_, sm_count_, bx_, -1, {}, 1, xb);
                     break;
-                case WFmt::INT8: dispatch_gemv<2>(w, x, m, y, ldy, s_, sm_count_, bx_); break;
+                case WFmt::INT8:
+                    if (i8h_) dispatch_gemv<9>(w, x, m, y, ldy, s_, sm_count_, bx_, -1, {}, 1, nullptr, xh_i8(w, x, M));
+                    else dispatch_gemv<2>(w, x, m, y, ldy, s_, sm_count_, bx_);
+                    break;
                 case WFmt::FP8:
                     dispatch_gemv<3>(w, x, m, y, ldy, s_, sm_count_, bx_, -1, {}, 1, nullptr, xh_rows(w, x, M));
                     break;
+                case WFmt::F16: dispatch_gemv<7>(w, x, m, y, ldy, s_, sm_count_, bx_); break;  // (x to fp16 in the tile)
                 case WFmt::FP8B:
+                case WFmt::FP8G:
+                case WFmt::FP4G:
+                case WFmt::FP8F:
                 case WFmt::INT4G: cuda_fail("gemm", "fp8b and int4 are for resident experts only"); break;
             }
             SK_LAUNCH("gemm/gemv");
@@ -314,6 +360,20 @@ public:
         materialize(x);
         const int64_t n4 = M * w.cols / 4;
         auto *xh = static_cast<__half *>(ensure(xh_trunk_, sizeof(__half) * M * w.cols));
+        launch_pdl(x_to_f16_kernel, dim3(static_cast<unsigned>(std::min<int64_t>(ceil_div(n4, kThreads), 4 * sm_count_))),
+                   dim3(kThreads), 0, s_, xh, x, n4);
+        return xh;
+    }
+    // ... and for half-int8 weights of rows too many for the tile's staging, x as fp16 rows (the same
+    // rounding: the same bits), read by the tile's lanes whole
+    const __half *xh_i8(const Weight &w, const float *x, int64_t M) {
+        if (M < 2 || blas_rows(w, M) || !gemv_tc_ok(w, x, w.cols) || tc_xs_bytes(M, w.cols) <= kTcXsMax) return nullptr;
+        return xh_any(x, M, w.cols);
+    }
+    const __half *xh_any(const float *x, int64_t M, int64_t K) {
+        materialize(x);
+        const int64_t n4 = M * K / 4;
+        auto *xh = static_cast<__half *>(ensure(xh_trunk_, sizeof(__half) * M * K));
         launch_pdl(x_to_f16_kernel, dim3(static_cast<unsigned>(std::min<int64_t>(ceil_div(n4, kThreads), 4 * sm_count_))),
                    dim3(kThreads), 0, s_, xh, x, n4);
         return xh;
@@ -352,7 +412,8 @@ public:
                 if (w.rows <= 0) continue;
                 if (jobs[i].ldy < w.rows) cuda_fail("gemm", "ldy < rows");
                 if ((w.fmt == WFmt::INT8 || w.fmt == WFmt::FP8) && !w.scale) cuda_fail("gemm", "8-bit weight without scales");
-                if (w.fmt == WFmt::FP8B || w.fmt == WFmt::INT4G) cuda_fail("gemm", "fp8b and int4 are for resident experts only");
+                if (w.fmt == WFmt::FP8B || w.fmt == WFmt::INT4G || w.fmt == WFmt::FP8G || w.fmt == WFmt::FP4G || w.fmt == WFmt::FP8F)
+                    cuda_fail("gemm", "fp8b, fp8g, fp4g and int4 are for resident experts only");
                 // a result its consumer takes as bf16: written as the (lazy) twin only
                 const bool want16 = jobs[i].y16_ok && i < 4 && jobs[i].ldy == w.rows;
                 LtPlan *p8 = fp8_plan(w, M, jobs[i].ldy, want16);
@@ -378,14 +439,14 @@ public:
         for (int i = 0; i < n; ++i) {
             const Weight &w = *jobs[i].w;
             const bool ok = !blas_rows(w, M) && g.n < kMaxGemvJobs && w.rows > 0 && gemv_tc_ok(w, jobs[i].x, w.cols) &&
-                            jobs[i].ldy >= w.rows && (w.fmt == WFmt::BF16 || w.scale);
+                            jobs[i].ldy >= w.rows && (w.fmt == WFmt::BF16 || w.fmt == WFmt::F16 || w.scale);
             if (!ok) {
                 gemm(w, jobs[i].x, M, jobs[i].y, jobs[i].ldy);
                 continue;
             }
             const int S = tc_split(w.rows, w.cols, wfmt_bytes(w.fmt));
             g.j[g.n++] = GemvJob{w.data, w.scale, jobs[i].x, jobs[i].y, w.cols, w.rows, jobs[i].ldy,
-                                 static_cast<int32_t>(w.fmt), static_cast<int32_t>(blocks), S};
+                                 w.fmt == WFmt::INT8 && i8h_ ? 9 : static_cast<int32_t>(w.fmt), static_cast<int32_t>(blocks), S};
             blocks += ceil_div(w.rows, 8 * (kTcWarps / S));
         }
         if (g.n == 0) return;
@@ -417,6 +478,17 @@ public:
             return;
         }
         for (int i = 0; i < g.n; ++i) materialize(static_cast<const float *>(g.j[i].x));
+        // every job fp16 or half-int8 weights: x's rows staged as fp16 (tc_tile XS), where they fit
+        bool xs = true;
+        int64_t kmax = 0;
+        for (int i = 0; i < g.n; ++i) xs = xs && (g.j[i].fmt == 7 || g.j[i].fmt == 9), kmax = std::max(kmax, g.j[i].K);
+        if (xs && tc_xs_bytes(M, kmax) <= kTcXsMax) {
+            const size_t sm = kTcSmem + tc_xs_bytes(M, kmax);
+            if (m > 8) launch_pdl(gemv_group_kernel<true, false, false, false, true>, dim3(grid), dim3(threads), sm, s_, g, m);
+            else launch_pdl(gemv_group_kernel<false, false, false, false, true>, dim3(grid), dim3(threads), sm, s_, g, m);
+            SK_LAUNCH("gemm_group");
+            return;
+        }
         if (bx_) {
             if (m > 8) launch_pdl(gemv_group_kernel<true, true>, dim3(grid), dim3(threads), kTcSmem, s_, g, m);
             else launch_pdl(gemv_group_kernel<false, true>, dim3(grid), dim3(threads), kTcSmem, s_, g, m);
@@ -2160,6 +2232,30 @@ public:
         sorted_ = Sorted{contrib, dn, lists.inv(), w, true};
         sorted_pairs_ = pairs, sorted_width_ = width, sorted_lists_ = lists;
     }
+    // FP4G prefill (NVFP4 experts at 4 bits, Inkling 2) on the same GEMM in its FP4G form: x's fp32
+    // rows gathered to fp16 as the decode tiles round them, gate/up with the GLU in the epilogue (fp16
+    // rows, as the tiles'), down -> fp32 rows left in expert order for the reduce (bf16 activations
+    // cost Inkling answers, so not bf16 here). fmt FP8F: the MXFP8 experts' copy for this GEMM, the same way.
+    void moe_experts_f4(float *contrib, const float *x, const float *w, int64_t N, int64_t k, const ExpertW *table,
+                        const MoeLists &lists, int64_t width, int64_t inter, bool silu, float b1, float b2,
+                        WFmt fmt = WFmt::FP4G, const __half *xh = nullptr) {
+        const int64_t pairs = N * k;
+        auto *xs = static_cast<__half *>(ensure(moe_xs_, sizeof(__half) * pairs * width));
+        auto *s16 = static_cast<__half *>(ensure(moe16_, sizeof(__half) * pairs * inter));
+        auto *dn = static_cast<float *>(ensure(moe_dn_, sizeof(float) * pairs * width));
+        const int4_gemm::Lists L{lists.meta,  lists.exps(), lists.start(), lists.pass_u(), lists.pass_b(), lists.plist(),
+                                 lists.maxp,  lists.pairs,  lists.slots};
+        const int64_t xs_rows = static_cast<int64_t>(moe_xs_.n / (sizeof(__half) * width));
+        const int64_t s16_rows = static_cast<int64_t>(moe16_.n / (sizeof(__half) * inter));
+        // (from x's fp16 rows when the caller gave them: moe_x16)
+        if (xh) int4_gemm::gather(xs, xh, int4_gemm::XType::F16, L, static_cast<int>(k), width, pairs, s_);
+        else int4_gemm::gather(xs, x, int4_gemm::XType::F32, L, static_cast<int>(k), width, pairs, s_);
+        int4_gemm::gate_up(s16, xs, xs_rows, L, table, width, inter, silu, b1, b2, s_, fmt);
+        int4_gemm::down(dn, s16, s16_rows, L, table, width, inter, s_, fmt, true);
+        SK_LAUNCH(fmt == WFmt::FP8F ? "moe_experts/fp8f gemm" : "moe_experts/fp4 gemm");
+        sorted_ = Sorted{contrib, dn, lists.inv(), w, false};
+        sorted_pairs_ = pairs, sorted_width_ = width, sorted_lists_ = lists;
+    }
     // The routed pairs' rows of the last moe_experts, left in expert order (see above).
     struct Sorted {
         const float *contrib = nullptr;
@@ -2172,6 +2268,12 @@ public:
         const Sorted s = sorted_.contrib == contrib ? sorted_ : Sorted{};
         sorted_ = Sorted{};
         return s;
+    }
+    // the next moe_experts' x as fp16 (route_ready_ without lists: its tiles and GEMMs read only that)
+    bool moe_x16(const float *x, const void *xh, int64_t n, int64_t width) override {
+        route_ready_ = RouteReady{};
+        route_ready_.x = x, route_ready_.xh = static_cast<const __half *>(xh), route_ready_.N = n, route_ready_.width = width;
+        return true;
     }
     void moe_materialize(float *contrib) override {
         const Sorted so = take_sorted(contrib);
@@ -2219,10 +2321,46 @@ public:
     bool int4_prefill_gemm(int64_t width, int64_t inter) const override {
         return i4gemm_ok_ && tc_moe_ok(WFmt::INT4G, width, inter) && int4_gemm::shape_ok(width, inter);
     }
+    // DEBUG: FULLM_MOE_TRACE=n: the n-th fused expert call's timeline (moe_tc_fused_kernel), to stderr
     static bool tc_moe_ok(WFmt fmt, int64_t width, int64_t inter) {
         if (fmt == WFmt::INT4G) return width % 256 == 0 && inter % 256 == 0;  // whole 128-byte row groups
+        if (fmt == WFmt::FP8G) return width % 16 == 0 && inter % 16 == 0;  // whole scale groups (a last row group may be short)
+        if (fmt == WFmt::FP4G) return width % 128 == 0 && inter % 128 == 0;  // whole 128-column groups (and 16-row tiles)
+        if (fmt == WFmt::FP8F) return width % 128 == 0 && inter % 128 == 0;  // (the GEMM only, below)
         const int E = wfmt_bytes(fmt);
         return fmt != WFmt::F32 && (width * E) % 256 == 0 && (inter * E) % 256 == 0;
+    }
+    // FULLM_MOE_STATS=1 (a debugging aid; synchronises each call, none in a recording): the experts a call
+    // routes to, averaged by (pairs, format), on stderr every 960 calls
+    std::map<std::pair<int64_t, int>, std::pair<double, int64_t>> moe_stat_acc;
+    int64_t moe_stat_n = 0;
+    void moe_stat(const MoeLists &lists, int64_t pairs, WFmt fmt) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s_, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return;
+        int32_t u = 0;
+        if (cudaMemcpyAsync(&u, lists.meta, 4, cudaMemcpyDeviceToHost, s_) != cudaSuccess || cudaStreamSynchronize(s_) != cudaSuccess) return;
+        auto &a = moe_stat_acc[{pairs, static_cast<int>(fmt)}];
+        a.first += u, ++a.second;
+        if (pairs >= 1024 && u > 0) {  // prompt steps: the GEMM tiles' tokens, 128-token tiles against 128 / 64 / 32
+            std::vector<int32_t> st(static_cast<size_t>(u) + 1);
+            if (cudaMemcpyAsync(st.data(), lists.start(), st.size() * 4, cudaMemcpyDeviceToHost, s_) == cudaSuccess &&
+                cudaStreamSynchronize(s_) == cudaSuccess) {
+                int64_t t128 = 0, tmix = 0, passes = 0, small = 0;
+                for (int32_t i = 0; i < u; ++i)
+                    for (int32_t c = st[size_t(i) + 1] - st[size_t(i)]; c > 0; c -= 128) {
+                        const int m = c < 128 ? c : 128;
+                        t128 += 128, tmix += m > 64 ? 128 : m > 32 ? 64 : 32, ++passes, small += m <= 64;
+                    }
+                if (moe_stat_n % 48 == 0)
+                    std::fprintf(stderr, "moe gemm tiles: pairs %lld experts %d passes %lld (%lld of <= 64): 128-token tiles %.0f%% used, mixed %.0f%%\n",
+                                 static_cast<long long>(pairs), u, static_cast<long long>(passes), static_cast<long long>(small),
+                                 100.0 * pairs / t128, 100.0 * pairs / tmix);
+            }
+        }
+        if (++moe_stat_n % 960 == 0)
+            for (const auto &kv : moe_stat_acc)
+                std::fprintf(stderr, "moe stats: pairs %lld fmt %d: %.1f experts a call (%lld calls)\n", static_cast<long long>(kv.first.first),
+                             kv.first.second, kv.second.first / double(kv.second.second), static_cast<long long>(kv.second.second));
     }
     void moe_experts(float *contrib, const float *x, const int32_t *idx, const float *w, int64_t N, int64_t k,
                      const ExpertW *table, int64_t n_experts, WFmt fmt, int64_t width, int64_t inter, bool silu,
@@ -2248,28 +2386,46 @@ public:
                            table, static_cast<int>(n_experts));
                 SK_LAUNCH("moe_experts/route");
             }
+            static const bool moe_stats = tc_env("FULLM_MOE_STATS", 0) != 0;
+            if (moe_stats) moe_stat(lists, pairs, fmt);
             // larger steps: two tiles per warp (items of 128 rows), half the items' start-up
             // latency; the same bits. Small ones keep 64-row items, enough blocks for the GPU.
             // (Four tiles per warp were measured slower at 8 and 16 tokens: fewer, longer items
             // load the persistent grid unevenly.)
             // (int4: always two, a warp's 16 rows being its tile's MMA rows)
-            const int nt = (pairs >= moe_nt2_pairs_ || fmt == WFmt::INT4G) && (2 * inter) % 128 == 0 && width % 128 == 0 ? 2 : 1;
+            // FP8G as A (FULLM_MOE_F8A=0: WF 6's tile, tokens as A): 16 rows a warp, whole 64-column groups
+            static const bool f8a_on = env_on("FULLM_MOE_F8A", true);
+            const bool f8a = fmt == WFmt::FP8G && f8a_on && width % 64 == 0 && inter % 64 == 0 && (2 * inter) % 128 == 0 &&
+                             width % 128 == 0;
+            const int nt = (pairs >= moe_nt2_pairs_ || fmt == WFmt::INT4G || fmt == WFmt::FP4G || f8a) && (2 * inter) % 128 == 0 &&
+                                   width % 128 == 0
+                               ? 2
+                               : 1;
             // persistent grids: every resident block slot (no blocks for unused expert slots)
-            const dim3 g1(static_cast<unsigned>(std::min<int64_t>(moe_blocks_, ceil_div(2 * inter, 64 * nt) * slots))),
-                g2(static_cast<unsigned>(std::min<int64_t>(moe_blocks_, ceil_div(width, 64 * nt) * slots))),
-                gf(static_cast<unsigned>(std::min<int64_t>(
-                    moe_fused_blocks_, (ceil_div(2 * inter, 64 * nt) + ceil_div(width, 64 * nt)) * slots))),
-                blk(kTcWarps * 32);
-            const bool fused = moe_fused_ && moe_done_ && moe_fused_blocks_ > 0;
+            const int fblocks = fmt == WFmt::FP4G ? moe_fused_blocks_f4_ : f8a ? moe_fused_blocks_f8_ : moe_fused_blocks_;
+            const size_t tsm = fmt == WFmt::FP4G ? kTcSmemF4 : f8a ? kTcSmemF8 : kTcSmem;  // the tiles' shared memory
+            const int64_t ipe1 = ceil_div(2 * inter, 64 * nt), ipe2 = ceil_div(width, 64 * nt);  // items an expert
+            // the fused kernel's down items: dn row blocks each, about a gate/up item's bytes (K =
+            // inter against width), while the blocks still get two items each (else one: a 1-row
+            // step's 8 passes, 5.24 -> 5.44 ms with 2); FULLM_MOE_DN overrides
+            static const int dn_env = static_cast<int>(tc_env("FULLM_MOE_DN", 0));
+            int dn = static_cast<int>(std::clamp<int64_t>((width + inter / 2) / inter, 1, ipe2));
+            if (lists.maxt() * (ipe1 + ceil_div(ipe2, dn)) < 2 * int64_t{fblocks}) dn = 1;
+            if (dn_env > 0) dn = static_cast<int>(std::min<int64_t>(dn_env, ipe2));
+            const int64_t ipd = ceil_div(ipe2, dn);  // the fused kernel's down items a tile pass
+            const dim3 g1(static_cast<unsigned>(std::min<int64_t>(moe_blocks_, ipe1 * slots))),
+                g2(static_cast<unsigned>(std::min<int64_t>(moe_blocks_, ipe2 * slots))),
+                gf(static_cast<unsigned>(std::min<int64_t>(fblocks, (ipe1 + ipd) * lists.maxt()))), blk(kTcWarps * 32);
+            const bool fused = moe_fused_ && moe_done_ && fblocks > 0 && lists.maxt() <= kMoeMaxPasses;
             const int kk = static_cast<int>(k), sl = silu ? 1 : 0, chain = moe_prefetch_ ? 1 : 0;
 #define SK_TCMOE_NT(WF, BX, NT, XH)                                                                                      \
     if (fused) {                                                                                                         \
-        launch_pdl(moe_tc_fused_kernel<WF, BX, NT, XH>, gf, blk, kTcSmem, s_, contrib, (void *)scratch, xin, lists, kk, w, \
-                   table, width, inter, sl, b1, b2, chain, moe_done_);                                                    \
+        launch_pdl(moe_tc_fused_kernel<WF, BX, NT, XH>, gf, blk, tsm, s_, contrib, (void *)scratch, xin, lists, kk, w,     \
+                   table, width, inter, sl, b1, b2, chain, moe_done_, dn);                                                \
     } else {                                                                                                             \
-        launch_pdl(moe_tc_gateup_kernel<WF, BX, NT, XH>, g1, blk, kTcSmem, s_, (void *)scratch, xin, lists, kk, table,   \
+        launch_pdl(moe_tc_gateup_kernel<WF, BX, NT, XH>, g1, blk, tsm, s_, (void *)scratch, xin, lists, kk, table,       \
                    width, inter, sl, b1, b2, chain);                                                                     \
-        launch_pdl(moe_tc_down_kernel<WF, BX, NT, XH>, g2, blk, kTcSmem, s_, contrib, (const void *)scratch, lists, w,    \
+        launch_pdl(moe_tc_down_kernel<WF, BX, NT, XH>, g2, blk, tsm, s_, contrib, (const void *)scratch, lists, w,        \
                    table, width, inter, chain);                                                                          \
     }
 #define SK_TCMOE(WF, BX, XH)            \
@@ -2300,9 +2456,17 @@ public:
                                       N > kGemvMaxRows && width % 128 == 0 && inter % 128 == 0;
             // INT4G prefill: the int4 GEMM over the same weights (else the decode tiles)
             const bool via_i4 = fmt == WFmt::INT4G && N > i4gemm_rows_ && int4_prefill_gemm(width, inter);
+            // FP4G prefill: the same GEMM over the E2M1 codes (FULLM_FP4_GEMM_ROWS, FULLM_NO_FP4_GEMM=1: off)
+            const bool via_f4 = fmt == WFmt::FP4G && N > f4gemm_rows_ && i4gemm_ok_ && f4gemm_on_ &&
+                                tc_moe_ok(WFmt::FP4G, width, inter) && int4_gemm::shape_ok(width, inter);
+            // FP8F: only this GEMM reads it (the caller sends it for prompt-sized steps)
+            if (fmt == WFmt::FP8F && !(i4gemm_ok_ && int4_gemm::shape_ok(width, inter)))
+                cuda_fail("moe_experts", "fp8f experts without the GEMM (or of a shape it does not take)");
             // the other paths read x as fp32 (CUTLASS and the int4 GEMM's gather take the twin)
             if (!via_cutlass && !via_cutlass8 && !via_i4) materialize(x);
-            if (via_cutlass) {
+            if (via_f4 || fmt == WFmt::FP8F) {
+                moe_experts_f4(contrib, x, w, N, k, table, lists, width, inter, silu, b1, b2, fmt, xh_ready);
+            } else if (via_cutlass) {
                 moe_experts_cutlass(contrib, x, w, N, k, table, lists, width, inter, silu, b1, b2);
             } else if (via_cutlass8) {
                 moe_experts_cutlass_fp8(contrib, x, w, N, k, table, lists, width, inter, silu, b1, b2);
@@ -2327,7 +2491,8 @@ public:
             // the activations the tiles read: fp32 x, or for e4m3 weights x as fp16 (the router's
             // copy when it made one, else converted here, once)
             const void *xin = x;
-            if (((fmt == WFmt::FP8 || fmt == WFmt::FP8B) && bx_) || fmt == WFmt::INT4G) {
+            if (((fmt == WFmt::FP8 || fmt == WFmt::FP8B) && bx_) || fmt == WFmt::INT4G || fmt == WFmt::FP8G ||
+                fmt == WFmt::FP4G) {
                 const __half *xh = xh_ready;
                 if (!xh) {
                     auto *c = static_cast<__half *>(ensure(xh16_, sizeof(__half) * N * width));
@@ -2344,6 +2509,14 @@ public:
                 case WFmt::FP8: SK_TCMOE_H(3) break;
                 case WFmt::FP8B: SK_TCMOE_H(4) break;
                 case WFmt::INT4G: SK_TCMOE_NT(5, true, 2, true) break;  // fp16 x rows in every mode
+                case WFmt::FP8G:  // the same (as A: 16 rows a warp)
+                    if (f8a) {
+                        SK_TCMOE_NT(10, true, 2, true)
+                    } else {
+                        SK_TCMOE(6, true, true)
+                    }
+                    break;
+                case WFmt::FP4G: SK_TCMOE_NT(8, true, 2, true) break;  // the same, 16 rows a warp
                 default: break;
             }
             }
@@ -2377,6 +2550,9 @@ public:
             case WFmt::FP8: SK_MOE(3); break;
             case WFmt::FP8B: cuda_fail("moe_experts", "fp8b experts need rows of whole 256-byte groups"); break;
             case WFmt::INT4G: cuda_fail("moe_experts", "int4 experts need widths of whole 256 columns"); break;
+            case WFmt::FP8G: cuda_fail("moe_experts", "fp8g experts need widths of whole 16 columns"); break;
+            case WFmt::FP4G: cuda_fail("moe_experts", "fp4g experts need widths of whole 128 columns"); break;
+            case WFmt::FP8F: cuda_fail("moe_experts", "fp8f experts are for the prefill GEMM only"); break;
         }
 #undef SK_MOE
     }
@@ -2894,6 +3070,7 @@ private:
                 case WFmt::F32: to_bf16_kernel<0><<<grid1d(N * K), kThreads, 0, s_>>>(w.data, N * K, s); break;
                 case WFmt::INT8: to_bf16_kernel<2><<<grid1d(N * K), kThreads, 0, s_>>>(w.data, N * K, s); break;
                 case WFmt::FP8: to_bf16_kernel<3><<<grid1d(N * K), kThreads, 0, s_>>>(w.data, N * K, s); break;
+                case WFmt::F16: to_bf16_kernel<7><<<grid1d(N * K), kThreads, 0, s_>>>(w.data, N * K, s); break;
                 default: break;
             }
             SK_LAUNCH("gemm/dequant");
@@ -3085,6 +3262,8 @@ private:
     unsigned *router_count_ = nullptr;  // the router's last-block counter, zero between calls
     unsigned *moe_done_ = nullptr;      // the fused expert kernel's per-expert counters, zero between calls
     int moe_fused_blocks_ = 0;          // its grid: at most the resident capacity
+    int moe_fused_blocks_f4_ = 0;       // ... of fp4's (its larger shared memory)
+    int moe_fused_blocks_f8_ = 0;       // ... of FP8G as A (likewise)
     // gate/up and down in one kernel (FULLM_MOE_FUSED=0: the two kernels; the same bits)
     const bool moe_fused_ = env_on("FULLM_MOE_FUSED", true);
     // INT4G steps of more than i4gemm_rows_ tokens run the int4 GEMM (int4_gemm.cu; off with
@@ -3095,6 +3274,11 @@ private:
     // from 16 there (the executor's set_int4_gemm_rows).
     bool i4gemm_ok_ = false;
     int64_t i4gemm_rows_ = tc_env("FULLM_INT4_GEMM_ROWS", kInt4TileRows);
+    // FP4G steps of more than this many tokens run the GEMM's FP4G form (320: kbench at Inkling 2's shapes, the
+    // capped GLU, after the GEMM's compact epilogue: the decode tiles ahead up to ~256 tokens, the GEMM 17-20%
+    // ahead at 512; a ~400-token prompt's first token 55 -> 50 ms)
+    int64_t f4gemm_rows_ = tc_env("FULLM_FP4_GEMM_ROWS", 320);
+    bool f4gemm_on_ = !env_on("FULLM_NO_FP4_GEMM", false);
     // routing lists the fused router built for the moe_experts call that follows (one step's
     // router -> experts pair; any other call in between clears it)
     struct RouteReady {
@@ -3109,6 +3293,7 @@ private:
     static constexpr int64_t kAttnCounters = 65536;
     unsigned *attn_count_ = nullptr;  // gqa_attention's per-(token, kv head) counters, zero between calls
     bool bx_ = false;  // tensor-core GEMVs and experts take bf16 activations (see set_exact_activations)
+    bool i8h_ = false;  // int8 GEMVs round x to fp16 (set_half_int8; the kernels' format 9)
 };
 
 }  // namespace

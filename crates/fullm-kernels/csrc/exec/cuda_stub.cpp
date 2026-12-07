@@ -6,6 +6,7 @@
 
 #include "backend.h"
 #include "fullm_exec.h"
+#include "ink2_gpu.h"
 
 namespace fullm {
 
@@ -14,6 +15,11 @@ std::unique_ptr<Backend> make_cuda_backend(int) {
 }
 
 bool cuda_available() { return false; }
+
+Ink2Gpu *ink2_cuda_create(int, bool, std::string &why) {
+    why = "this build of fullm has no CUDA backend (rebuild with --features cuda)";
+    return nullptr;
+}
 
 }  // namespace fullm
 

@@ -52,6 +52,50 @@ template <>
 struct WT<5> {  // INT4G: two per byte (int4_group.h); only the tensor-core tiles read it
     static constexpr int kElem = 1;  // not used for it: tc_tile counts its bytes itself
 };
+template <>
+struct WT<7> {  // F16
+    static constexpr int kElem = 2;
+    __device__ static float at(const void *p, int64_t i) {
+        return __half2float(__ushort_as_half(__ldg(static_cast<const unsigned short *>(p) + i)));
+    }
+};
+template <>
+struct WT<6> {  // FP8G: E4M3 with a scale per row per 16 columns (backend.h); only the tensor-core tiles read it
+    static constexpr int kElem = 1;
+};
+template <>
+struct WT<9> {  // INT8 read with fp16 activations (the backend's set_half_int8): the codes as INT8's
+    static constexpr int kElem = 1;
+    __device__ static float at(const void *p, int64_t i) {
+        return static_cast<float>(__ldg(static_cast<const signed char *>(p) + i));
+    }
+};
+template <>
+struct WT<8> {  // FP4G: E2M1 codes, two per byte (backend.h); only the tensor-core tiles read it
+    static constexpr int kElem = 1;  // not used for it: tc_tile_f4 counts its bytes itself
+};
+
+// int8: a word's four codes as two f16x2 registers (bytes 0, 1 and 2, 3): each code + 128 under
+// fp16 1024 (exact), minus 1152
+__device__ __forceinline__ void i8x4_f16x2(uint32_t w, uint32_t &lo, uint32_t &hi) {
+    const uint32_t u = w ^ 0x80808080u;
+    const __half2 k1152 = __halves2half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
+    uint32_t a = __byte_perm(u, 0x64646464u, 0x5140), b = __byte_perm(u, 0x64646464u, 0x7362);
+    const __half2 ha = __hsub2(*reinterpret_cast<__half2 *>(&a), k1152), hb = __hsub2(*reinterpret_cast<__half2 *>(&b), k1152);
+    lo = *reinterpret_cast<const uint32_t *>(&ha), hi = *reinterpret_cast<const uint32_t *>(&hb);
+}
+
+// FP4G: one word of E2M1 codes to its eight values as four f16x2 registers, in the order of
+// int4x8_f16x2 below (backend.h places each code where these masks find it). A code's magnitude
+// bits (e1 e0 m) land on fp16's exponent bits 1-0 and mantissa bit 9, its sign on the sign bit:
+// the fp16 value is the code's value times 2^-14 exactly (0.5 becomes the subnormal 2^-15), so the
+// caller multiplies the sums by 2^14. One to four integer ops a register.
+__device__ __forceinline__ void e2m1x8_f16x2(uint32_t w, uint32_t (&h)[4]) {
+    h[0] = w & 0x8E008E00u;
+    h[1] = (w << 3) & 0x8E008E00u;
+    h[2] = ((w << 9) & 0x0E000E00u) | ((w << 2) & 0x80008000u);
+    h[3] = ((w << 6) & 0x0E000E00u) | ((w << 1) & 0x80008000u);
+}
 
 // INT4G: one packed 32-bit word to its 8 values as four f16x2 registers, nibbles (0,4) (1,5)
 // (2,6) (3,7) (int4_group.h places them so these are an MMA's A fragment): masked nibbles under
@@ -85,13 +129,19 @@ __device__ __forceinline__ void decode16(const uint4 r, float *w) {
     if (WF == 0) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) w[i] = __uint_as_float(u[i]);
+    } else if (WF == 7) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&u[i]));
+            w[2 * i] = f.x, w[2 * i + 1] = f.y;
+        }
     } else if (WF == 1) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             w[2 * i] = __uint_as_float(u[i] << 16);
             w[2 * i + 1] = __uint_as_float(u[i] & 0xFFFF0000u);
         }
-    } else if (WF == 2) {
+    } else if (WF == 2 || WF == 9) {
         // exact int8 -> f32 in full-rate ops: 1.5 * 2^23 + b has b in the low mantissa bits
 #pragma unroll
         for (int i = 0; i < 4; ++i)

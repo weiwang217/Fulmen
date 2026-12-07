@@ -11,8 +11,11 @@
 //         n prompt chunks of qn queries each instead, ending at ctx, through FlashAttention-3;
 //         kv=int4: the int4 cache written through qk_rope_append, checked against the bf16 kernel over
 //         its decoded values)
-//   moe   n=16 fmt=bf16|fp8b|int4 e=128 k=8 width=2048 inter=768 iters=20
-//         the resident experts (moe_experts) for n tokens, top-k of e random experts each
+//   moe   n=16 fmt=bf16|fp8b|int4|fp4|fp8f e=128 k=8 width=2048 inter=768 skew=0 iters=20
+//         the resident experts (moe_experts) for n tokens, top-k of e random experts each (skew > 0:
+//         expert e drawn with weight exp(-skew e / E); 2.5 gives Inkling 2's ~1700-token passes: 176,
+//         77 of 64 tokens or fewer); fp4 / fp8f: FP4G / FP8F (prompt steps: the GEMM, int4_gemm.cu);
+//         caps=4,25: the capped GLU of Inkling 2 (b1 tanh(g / b1) sigmoid(g) b2 tanh(u / b2)) for SiLU
 //   gemv  n=1 fmt=bf16|int8|fp8 rows=19456 cols=2560 iters=200
 //         the dense trunk's GEMV over a random matrix (default Qwen3-4B's gate/up)
 //   mla   nq=8192 ctx=100000 segs=1 h=32 page=16 keys=0 heads=0 iters=3
@@ -101,6 +104,10 @@ using Params = std::map<std::string, std::string>;
 int64_t geti(const Params &p, const char *k, int64_t d) {
     auto it = p.find(k);
     return it == p.end() ? d : std::stoll(it->second);
+}
+double getd(const Params &p, const char *k, double d) {
+    auto it = p.find(k);
+    return it == p.end() ? d : std::stod(it->second);
 }
 std::string gets(const Params &p, const char *k, const char *d) {
     auto it = p.find(k);
@@ -372,8 +379,20 @@ std::string moe(Backend &be, const Params &p) {
     const int64_t n = geti(p, "n", 16), E = geti(p, "e", 128), k = geti(p, "k", 8), W = geti(p, "width", 2048),
                   I = geti(p, "inter", 768), iters = geti(p, "iters", 20);
     const std::string f = gets(p, "fmt", "int4");
-    const WFmt fmt = f == "bf16" ? WFmt::BF16 : f == "fp8b" ? WFmt::FP8B : f == "int4" ? WFmt::INT4G : WFmt::F32;
-    if (fmt == WFmt::F32) throw std::runtime_error("moe: fmt=bf16|fp8b|int4");
+    const WFmt fmt = f == "bf16"   ? WFmt::BF16
+                     : f == "fp8b" ? WFmt::FP8B
+                     : f == "int4" ? WFmt::INT4G
+                     : f == "fp4"  ? WFmt::FP4G
+                     : f == "fp8f" ? WFmt::FP8F
+                                   : WFmt::F32;
+    if (fmt == WFmt::F32) throw std::runtime_error("moe: fmt=bf16|fp8b|int4|fp4|fp8f");
+    const double skew = getd(p, "skew", 0.0);
+    // caps=4,25: the capped GLU b1 tanh(g / b1) sigmoid(g) b2 tanh(u / b2) (Inkling 2's experts) for SiLU
+    float cap1 = 0.0f, cap2 = 0.0f;
+    if (const std::string c = gets(p, "caps", ""); !c.empty()) {
+        const size_t comma = c.find(',');
+        cap1 = std::stof(c.substr(0, comma)), cap2 = comma == std::string::npos ? cap1 : std::stof(c.substr(comma + 1));
+    }
     if (!be.moe_gate_up_interleaved(fmt, W, I)) throw std::runtime_error("moe: no tensor-core expert path for this shape");
     be.set_expert_format(fmt);
     Mem m(be);
@@ -382,6 +401,8 @@ std::string moe(Backend &be, const Params &p) {
     auto bytes_of = [&](int64_t rows, int64_t cols) -> size_t {
         if (fmt == WFmt::BF16) return static_cast<size_t>(rows * cols * 2);
         if (fmt == WFmt::FP8B) return static_cast<size_t>(rows * cols);
+        if (fmt == WFmt::FP4G) return static_cast<size_t>(fullm::fp4g_bytes(rows, cols));
+        if (fmt == WFmt::FP8F) return static_cast<size_t>(fullm::fp8f_bytes(rows, cols));
         return static_cast<size_t>(rows * cols / 2);
     };
     auto scales_of = [&](int64_t rows, int64_t cols) -> size_t {
@@ -396,6 +417,12 @@ std::string moe(Backend &be, const Params &p) {
                 const uint16_t v = bf16_of(0.05f * rng.uni());
                 std::memcpy(h.data() + 2 * i, &v, 2);
             }
+        } else if (fmt == WFmt::FP4G || fmt == WFmt::FP8F) {  // codes / values, e4m3 scales near 1, the factor
+            const int64_t nv = fmt == WFmt::FP4G ? rows * cols / 2 : rows * cols, ns = rows * cols / 16;
+            for (int64_t i = 0; i < nv; ++i) h[size_t(i)] = static_cast<uint8_t>(rng.next() & (fmt == WFmt::FP8F ? 0xF7u : 0xFFu));
+            for (int64_t i = 0; i < ns; ++i) h[size_t(nv + i)] = static_cast<uint8_t>(0x30 + rng.next() % 16);
+            const float fac = 0.01f;
+            std::memcpy(h.data() + nv + ns, &fac, 4);
         } else {
             for (auto &b : h) b = static_cast<uint8_t>(rng.next() & (fmt == WFmt::FP8B ? 0xF7u : 0xFFu));
         }
@@ -421,11 +448,19 @@ std::string moe(Backend &be, const Params &p) {
     std::vector<char> used(static_cast<size_t>(E));
     int64_t distinct = 0;
     std::vector<char> any(static_cast<size_t>(E), 0);
+    std::vector<double> cdf(static_cast<size_t>(E));  // skew: the experts' cumulative weights
+    for (int64_t e = 0; e < E; ++e)
+        cdf[size_t(e)] = (e ? cdf[size_t(e - 1)] : 0.0) + std::exp(-skew * double(e) / double(E));
+    auto draw = [&]() -> int64_t {
+        if (skew <= 0.0) return static_cast<int64_t>(rng.next() % static_cast<uint64_t>(E));
+        const double u = double(rng.next() >> 11) / double(1ull << 53) * cdf.back();
+        return std::min<int64_t>(E - 1, std::lower_bound(cdf.begin(), cdf.end(), u) - cdf.begin());
+    };
     for (int64_t t = 0; t < n; ++t) {
         std::fill(used.begin(), used.end(), 0);
         for (int64_t j = 0; j < k; ++j) {
             int64_t e;
-            do e = static_cast<int64_t>(rng.next() % static_cast<uint64_t>(E));
+            do e = draw();
             while (used[static_cast<size_t>(e)]);
             used[static_cast<size_t>(e)] = 1;
             idx[static_cast<size_t>(t * k + j)] = static_cast<int32_t>(e);
@@ -440,7 +475,7 @@ std::string moe(Backend &be, const Params &p) {
     float *scratch = static_cast<float *>(m.alloc(sizeof(float) * n * k * I));
     be.set_exact_activations(false);
     const double ms = time_ms(be, iters, [&] {
-        be.moe_experts(contrib, xd, id, wd, n, k, td, E, fmt, W, I, true, 0.0f, 0.0f, scratch);
+        be.moe_experts(contrib, xd, id, wd, n, k, td, E, fmt, W, I, cap1 <= 0.0f, cap1, cap2, scratch);
     });
     be.set_exact_activations(true);
     const double bytes = double(distinct) * double(bytes_of(2 * I, W) + bytes_of(W, I));

@@ -223,6 +223,10 @@ const char *fmt_name(WFmt f) {
         case WFmt::FP8: return "fp8";
         case WFmt::FP8B: return "fp8b";
         case WFmt::INT4G: return "int4";
+        case WFmt::FP8G: return "fp8g";
+        case WFmt::F16: return "f16";
+        case WFmt::FP4G: return "fp4g";
+        case WFmt::FP8F: return "fp8f";
     }
     return "?";
 }
@@ -278,8 +282,19 @@ HostWeight random_weight(WFmt fmt, int64_t rows, int64_t cols, Rng &rng) {
                 w[i] = b;
             }
             break;
+        case WFmt::F16: {
+            w.resize(ne * 2);
+            for (size_t i = 0; i < ne; ++i) {
+                const uint16_t b = fullm::f32_f16_bits(rng.uni());
+                std::memcpy(w.data() + 2 * i, &b, 2);
+            }
+            break;
+        }
         case WFmt::FP8B:
         case WFmt::INT4G:
+        case WFmt::FP8G:
+        case WFmt::FP4G:
+        case WFmt::FP8F:
             break;  // quantised by the moe cases from bf16 (quantize_fp8_blocks / quantize_int4_groups)
     }
     if (fmt == WFmt::INT8 || fmt == WFmt::FP8) {
@@ -306,11 +321,21 @@ void test_moe(Report &r, Backend &cpu, Backend &gpu, SmallGrid small) {
     test_moe_case(r, cpu, gpu, 3, 6, 64, 96);
     test_moe_case(r, cpu, gpu, 3, 6, 256, 256);
     test_moe_case(r, cpu, gpu, 20, 3, 256, 256);
+    // rows that end inside a 256-column group (fp8g: sub-chunks and lanes past the row are skipped)
+    test_moe_case(r, cpu, gpu, 5, 6, 288, 144);
+    test_moe_case(r, cpu, gpu, 40, 3, 288, 144);
+    // ... with two tiles a warp and chained calls (Inkling 2's 2304 x 1152 is of this kind)
+    test_moe_case(r, cpu, gpu, 16, 3, 384, 320, small);
+    test_moe_case(r, cpu, gpu, 40, 6, 384, 320);
     // 768 wide: every tile call is >= 3 weight groups (fp8b: exactly 3 at one tile per warp), so
     // the calls chain; 3 tokens give one-tile items, 16 over 3 experts two-tile items of two
     // 16-pair calls. On a 3-block grid each block walks many items (the full grid: about one).
     test_moe_case(r, cpu, gpu, 3, 6, 768, 768, small);
     test_moe_case(r, cpu, gpu, 16, 3, 768, 768, small);
+    // fp4g at Inkling 2's proportions (whole 128-column groups): gate/up 9 groups a row (its calls
+    // chain), down 5 (fewer than the ring holds: each call fills its own)
+    test_moe_case(r, cpu, gpu, 4, 6, 1152, 640, small);
+    test_moe_case(r, cpu, gpu, 24, 3, 1152, 640);
     // above 64 tokens int4 runs the int4 GEMM (int4_gemm.cu): ~350 pairs per expert, so full
     // 128-pair passes and a partial one each; 768 wide: six scale groups, three 256-row tiles of down
     test_moe_case(r, cpu, gpu, 520, 6, 256, 256);
@@ -328,12 +353,18 @@ void test_moe_case(Report &r, Backend &cpu, Backend &gpu, int64_t N, int64_t n_e
     const auto wts = rng.vec(static_cast<size_t>(N * k), 0.5f);
     std::vector<int32_t> idx(static_cast<size_t>(N * k));
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int32_t>((i * 5 + 1) % n_exp);
-    for (WFmt fmt : {WFmt::BF16, WFmt::INT8, WFmt::FP8B, WFmt::INT4G}) {
+    for (WFmt fmt : {WFmt::BF16, WFmt::INT8, WFmt::FP8B, WFmt::INT4G, WFmt::FP8G, WFmt::FP4G}) {
         // fp8b: the tensor-core tiles and the blockwise GEMM only (rows of whole 256-byte groups);
         // int4: the tiles and the int4 GEMM (widths of whole 256 columns), always with fp16
         // activations
         if ((fmt == WFmt::FP8B || fmt == WFmt::INT4G) && (width % 256 || inter % 256)) continue;
-        const bool q16 = fmt == WFmt::BF16 || fmt == WFmt::FP8B || fmt == WFmt::INT4G;  // host data bf16
+        // fp8g: the tiles only, on the backends that have it (rows of whole 16 columns; a row's last
+        // 256-column group may be short), always with fp16 activations
+        if (fmt == WFmt::FP8G && (width % 16 || inter % 16 || !(gpu.caps().expert_formats & fmt_bit(fmt)))) continue;
+        // fp4g: likewise, widths of whole 128 columns
+        if (fmt == WFmt::FP4G && (width % 128 || inter % 128 || !(gpu.caps().expert_formats & fmt_bit(fmt)))) continue;
+        const bool q16 = fmt == WFmt::BF16 || fmt == WFmt::FP8B || fmt == WFmt::INT4G || fmt == WFmt::FP8G ||
+                         fmt == WFmt::FP4G;  // host data bf16
         for (bool silu : {true, false}) {
             if (!silu && !has_fam(gpu, FAM_KIMI)) continue;  // SiTU-GLU is Kimi's
             const std::string name = std::string("moe_experts/") + fmt_name(fmt) + (silu ? "/silu" : "/situ") + "/N" +
@@ -386,6 +417,18 @@ void test_moe_case(Report &r, Backend &cpu, Backend &gpu, int64_t N, int64_t n_e
                                              w.layout);
                         w.data = ar.up(q);
                         w.scale = ar.up(s4);
+                        return w;
+                    }
+                    if (fmt == WFmt::FP8G) {  // values, scales and the factor in one block
+                        std::vector<uint8_t> q(static_cast<size_t>(fullm::fp8g_bytes(rows, cols)));
+                        fullm::quantize_fp8_groups(reinterpret_cast<const uint16_t *>(d.data()), rows, cols, q.data(), 0.75f);
+                        w.data = ar.up(q);
+                        return w;
+                    }
+                    if (fmt == WFmt::FP4G) {  // codes, scales and the factor in one block
+                        std::vector<uint8_t> q(static_cast<size_t>(fullm::fp4g_bytes(rows, cols)));
+                        fullm::quantize_fp4_groups(reinterpret_cast<const uint16_t *>(d.data()), rows, cols, q.data(), 0.75f);
+                        w.data = ar.up(q);
                         return w;
                     }
                     if (fmt == WFmt::FP8B) {  // as the executor stores them: blocks over the stored matrix
@@ -459,7 +502,7 @@ void test_moe_case(Report &r, Backend &cpu, Backend &gpu, int64_t N, int64_t n_e
             // exact activations: the rounding grows as the square root of the dot length (bf16 at
             // 768 wide: 9.6e-6 against the CPU, 1.2e-5 with the router's picks)
             // (int4: its tiles round x to fp16 even here)
-            const double tol_exact = fmt == WFmt::INT4G
+            const double tol_exact = fmt == WFmt::INT4G || fmt == WFmt::FP8G || fmt == WFmt::FP4G
                                          ? 1e-2
                                          : 1e-5 * std::sqrt(std::max(1.0, static_cast<double>(std::max(width, inter)) / 256.0));
             for (bool routed : {false, true}) {
@@ -639,6 +682,15 @@ void test_gemm_group(Report &r, Backend &cpu, Backend &gpu) {
             compare(r, name + " (bitwise vs separate)", run(gpu, false), run(gpu, true), 0.0);
         } catch (const std::exception &e) {
             r.error(name, e.what());
+        }
+        if (gpu.set_half_int8(true)) {  // int8 with fp16 activations: grouped as alone
+            try {
+                compare(r, name + "/half int8 (bitwise vs separate)", run(gpu, false), run(gpu, true), 0.0);
+                compare(r, name + "/half int8", run(cpu, true), run(gpu, true), 5e-3);
+            } catch (const std::exception &e) {
+                r.error(name + "/half int8", e.what());
+            }
+            gpu.set_half_int8(false);
         }
     }
 }
@@ -950,7 +1002,9 @@ void test_mlp_bf16(Report &r, Backend &cpu, Backend &gpu) {
 
 void test_gemm(Report &r, Backend &cpu, Backend &gpu) {
     const int64_t N = 37, ldy = N + 3;
-    for (WFmt fmt : {WFmt::F32, WFmt::BF16, WFmt::INT8, WFmt::FP8}) {
+    for (WFmt fmt : {WFmt::F32, WFmt::BF16, WFmt::INT8, WFmt::FP8, WFmt::F16}) {
+        // f16: on the backends that have it; the tiles round x to fp16 (2^-11 of each element)
+        if (fmt == WFmt::F16 && !(gpu.caps().dense_formats & fmt_bit(fmt))) continue;
         for (int64_t K : {256, 200}) {
             Rng rng(1000 + static_cast<int>(fmt) * 10 + K);
             const HostWeight hw = random_weight(fmt, N, K, rng);
@@ -959,7 +1013,8 @@ void test_gemm(Report &r, Backend &cpu, Backend &gpu) {
                 const std::vector<float> y0(static_cast<size_t>(M * ldy), 7.0f);  // sentinel past N
                 const std::string name = std::string("gemm/") + fmt_name(fmt) + "/K" + std::to_string(K) + "/M" +
                                          std::to_string(M);
-                check(r, cpu, gpu, name, M <= fullm::kGemvMaxRows ? 1e-5 : 2e-2, [&](Backend &be) {
+                const double tol = M > fullm::kGemvMaxRows ? 2e-2 : fmt == WFmt::F16 && K % 128 == 0 ? 5e-3 : 1e-5;
+                check(r, cpu, gpu, name, tol, [&](Backend &be) {
                     Arena ar(be);
                     const Weight wt = hw.upload(ar);
                     const float *xd = ar.up(x);
@@ -967,6 +1022,18 @@ void test_gemm(Report &r, Backend &cpu, Backend &gpu) {
                     be.gemm(wt, xd, M, yd, ldy);
                     return ar.down(yd, y0.size());
                 });
+                // int8 with fp16 activations (set_half_int8, where the backend has it): as f16's
+                if (fmt == WFmt::INT8 && M <= fullm::kGemvMaxRows && gpu.set_half_int8(true)) {
+                    check(r, cpu, gpu, name + "/half", K % 128 == 0 ? 5e-3 : 1e-5, [&](Backend &be) {
+                        Arena ar(be);
+                        const Weight wt = hw.upload(ar);
+                        const float *xd = ar.up(x);
+                        float *yd = ar.up(y0);
+                        be.gemm(wt, xd, M, yd, ldy);
+                        return ar.down(yd, y0.size());
+                    });
+                    gpu.set_half_int8(false);
+                }
             }
         }
     }

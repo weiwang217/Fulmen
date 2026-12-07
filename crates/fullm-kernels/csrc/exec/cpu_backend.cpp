@@ -33,6 +33,10 @@ size_t Weight::bytes() const {
         case WFmt::FP8: return n + static_cast<size_t>(rows) * 4;
         case WFmt::FP8B: return n + static_cast<size_t>(fp8b_scales(rows, cols)) * 4;
         case WFmt::INT4G: return static_cast<size_t>(int4g_bytes(rows, cols)) + static_cast<size_t>(int4g_scales(rows, cols)) * 4;
+        case WFmt::FP8G: return static_cast<size_t>(fp8g_bytes(rows, cols));
+        case WFmt::F16: return n * 2;
+        case WFmt::FP4G: return static_cast<size_t>(fp4g_bytes(rows, cols));
+        case WFmt::FP8F: return static_cast<size_t>(fp8f_bytes(rows, cols));
     }
     return 0;
 }
@@ -81,6 +85,39 @@ void weight_row(const Weight &w, int64_t r, float *out) {
             for (int64_t i = 0; i < c; ++i) out[i] = t[p[i]] * w.scale[r];
             break;
         }
+        case WFmt::F16: {
+            const uint16_t *p = static_cast<const uint16_t *>(w.data) + r * c;
+            for (int64_t i = 0; i < c; ++i) out[i] = f16_bits_f32(p[i]);
+            break;
+        }
+        case WFmt::FP8G: {
+            const int64_t kp = fp8g_kp(c);
+            const uint8_t *base = static_cast<const uint8_t *>(w.data), *p = base + r * kp;
+            const uint8_t *s = base + w.rows * kp + r * (kp / 16);
+            const float *t = sk_fp8_e4m3_table();
+            float f;
+            std::memcpy(&f, base + w.rows * kp / 16 * 17, 4);
+            for (int64_t i = 0; i < c; ++i) {
+                const int64_t g = i / 16 % 16;  // the scale's place in its 256-column group: 4 q + t
+                out[i] = t[p[i]] * t[s[i / 256 * 16 + (g % 4) * 4 + g / 4]] * f;
+            }
+            break;
+        }
+        case WFmt::FP4G: {
+            static const float e2m1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+            const uint8_t *base = static_cast<const uint8_t *>(w.data);
+            const float *t = sk_fp8_e4m3_table();
+            float f;
+            std::memcpy(&f, base + fp4g_factor(w.rows, c), 4);
+            for (int64_t i = 0; i < c; ++i) {
+                uint32_t word;
+                std::memcpy(&word, base + fp4g_word(c, r, i), 4);
+                const uint32_t code = fp4g_code(word, r & 1, static_cast<int>(i % 4));
+                const float v = code & 8u ? -e2m1[code & 7u] : e2m1[code & 7u];
+                out[i] = v * t[base[fp4g_scale(w.rows, c, r, i)]] * f;
+            }
+            break;
+        }
         case WFmt::FP8B: {
             const uint8_t *p = static_cast<const uint8_t *>(w.data) + r * c;
             const float *t = sk_fp8_e4m3_table();
@@ -91,6 +128,20 @@ void weight_row(const Weight &w, int64_t r, float *out) {
             const uint8_t *p = static_cast<const uint8_t *>(w.data);
             for (int64_t i = 0; i < c; ++i)
                 out[i] = static_cast<float>(int4g_value(p, w.rows, c, r, i, w.layout)) * w.scale[int4g_scale_index(w.rows, r, i)];
+            break;
+        }
+        case WFmt::FP8F: {  // (backend.h: FP4G's order at 8 bits)
+            const uint8_t *p = static_cast<const uint8_t *>(w.data);
+            const float *t = sk_fp8_e4m3_table();
+            float f;
+            std::memcpy(&f, p + fp8f_factor(w.rows, c), 4);
+            const int64_t g = (r % 16) / 2, b = r & 1;
+            for (int64_t i = 0; i < c; ++i) {
+                const int64_t lane = 4 * g + (i % 64) / 16, s = (i % 16) / 4;
+                const int64_t at = (((r / 16) * (c / 64) + i / 64) * 32 + lane) * 32 + (2 * s + b) * 4 + i % 4;
+                const int64_t sc = w.rows * c + (r / 16) * c + (i / 128) * 128 + lane * 4 + (i % 128) / 64 * 2 + b;
+                out[i] = t[p[at]] * t[p[sc]] * f;
+            }
             break;
         }
     }
@@ -114,6 +165,10 @@ void gemm_range(const Weight &w, const float *x, int64_t M, int64_t n0, int64_t 
                 break;
             }
             [[fallthrough]];
+        case WFmt::FP8G:
+        case WFmt::FP4G:
+        case WFmt::FP8F:
+        case WFmt::F16:
         case WFmt::FP8B: {
             // each row decoded with its scales (scalar), then the same SIMD dots as every format
             Weight wc = w;

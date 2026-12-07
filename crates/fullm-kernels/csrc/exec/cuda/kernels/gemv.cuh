@@ -78,7 +78,7 @@ __device__ __forceinline__ void gemv_vec_warp(const void *__restrict__ W, const 
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         if (r < nr) {  // warp-uniform
-            const float sc = (WF == 2 || WF == 3) ? __ldg(scale + nb + r) : 1.0f;
+            const float sc = (WF == 2 || WF == 3 || WF == 9) ? __ldg(scale + nb + r) : 1.0f;
 #pragma unroll
             for (int m = 0; m < MAXM; ++m) {
                 if (m < M) {
@@ -116,7 +116,7 @@ __device__ __forceinline__ void gemv_scalar_warp(const void *__restrict__ W, con
             }
         }
     }
-    const float sc = (WF == 2 || WF == 3) ? __ldg(scale + n) : 1.0f;
+    const float sc = (WF == 2 || WF == 3 || WF == 9) ? __ldg(scale + n) : 1.0f;
 #pragma unroll
     for (int m = 0; m < MAXM; ++m) {
         if (m < M) {  // warp-uniform
@@ -160,10 +160,25 @@ constexpr int kTcWarps = 8;
 constexpr int kTcStages = 4;
 // dynamic shared memory of a tensor-core block: the weight rings, then the split partials
 constexpr size_t kTcSmem = sizeof(uint4) * kTcWarps * kTcStages * 128 + sizeof(float) * kTcWarps * 128;
+// FP4G's tiles: the weight rings, then a ring of scales (1 KB a warp)
+// (4, not 8: half the shared memory leaves the carve-out's L1 ~156 KB, not ~92, for the lanes' x loads; the
+// FP4 decode calls 2-4% faster in kbench, c=32 decode +2-3%; 3 groups a warp in flight still cover the memory)
+constexpr int kF4Stages = 4;
+// XS tiles (fp16 and half-int8 weights): x's rows as fp16 after the rings, each row K + 8 halves
+// (16-byte rows, and rows of a run apart by a bank offset). At most this many bytes of them.
+constexpr size_t kTcXsMax = 40 * 1024;
+inline size_t tc_xs_bytes(int64_t M, int64_t K) { return static_cast<size_t>(M) * static_cast<size_t>(K + 8) * 2; }
+constexpr size_t kTcSmemF4 = sizeof(uint4) * kTcWarps * kF4Stages * 64 + sizeof(uint32_t) * kTcWarps * kF4Stages * 32;
+// FP8G as A: the weight rings, then a ring of two scale words a lane (2 KB a warp)
+constexpr size_t kTcSmemF8 = sizeof(uint4) * kTcWarps * kF4Stages * 64 + sizeof(uint32_t) * kTcWarps * kF4Stages * 64;
 
 __device__ __forceinline__ void cp_async16(void *smem, const void *gmem) {
     const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(a), "l"(gmem));
+}
+__device__ __forceinline__ void cp_async4(void *smem, const void *gmem) {
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(a), "l"(gmem));
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;"); }
 template <int N>
@@ -210,6 +225,11 @@ __device__ __forceinline__ uint32_t e4m3x2_hi_f16x2(uint32_t w) {
     asm("{\n .reg .b16 lo, hi;\n mov.b32 {lo, hi}, %1;\n cvt.rn.f16x2.e4m3x2 %0, hi;\n}" : "=r"(out) : "r"(w));
     return out;
 #endif
+}
+// the two fp16 products of two f16x2 registers
+__device__ __forceinline__ uint32_t f16x2_mul(uint32_t a, uint32_t b) {
+    const __half2 v = __hmul2(*reinterpret_cast<const __half2 *>(&a), *reinterpret_cast<const __half2 *>(&b));
+    return *reinterpret_cast<const uint32_t *>(&v);
 }
 // two floats in fp16's range as an f16x2 register (lo in the low half)
 __device__ __forceinline__ uint32_t f16x2_in_range(float lo, float hi) {
@@ -297,6 +317,13 @@ __device__ __forceinline__ void load_x(float (&v)[P], const float *p, bool ok) {
 // 128-wide K blocks (sub-chunks q 0-1 and 2-3), and a tile's 8 rows lie in one 128-row block, so
 // each K block's sums are scaled by one value before they join the tile's sums (out() then
 // receives scaled sums).
+// WF 6 (FP8G, S = 1 and fp16 x rows only): a lane's 16 bytes are 16 columns of one row, which
+// share one scale: the row's 16 scales of a 256-column group (4 bytes a lane: its four sub-chunks')
+// stream through a ring of their own, in the memory the splits' partials would take, and a lane
+// multiplies its eight f16x2 registers by its scale before the MMAs (a value times a scale is exact
+// in fp16 for the codes of NVFP4 and MXFP8). Rows are fp8g_kp(K) bytes apart, K a multiple of 16:
+// a last group may be short (sub-chunks past K are skipped, lanes past K read no x). The matrix's
+// factor multiplies the sums.
 // ch (TcChain *): consecutive calls of a kernel sharing each warp's weight stream (S = 1 only).
 //
 // A chain of tc_tile calls (S = 1: each warp owns its ring, and nothing else of the shared memory
@@ -435,8 +462,237 @@ __device__ __forceinline__ void tc_tile_i4(const void *__restrict__ W, int M, in
     __syncthreads();  // the ring is free for the next call
 }
 
+// FP4G tiles (NVFP4 experts at 4 bits, backend.h; the expert kernels: S = 1, chained, NT = 2):
+// tc_tile_i4's structure (the weights as the A operand, a warp's 16 rows one MMA tile, the tokens
+// as B, out() given a token's row pair) over E2M1 codes. A lane's 16 columns of a chunk are one
+// scale group, so its two rows' e4m3 scales multiply its fragments in fp16, exactly: a code (two
+// significant bits, times 2^-14: e2m1x8_f16x2) times a scale (four) is a multiple of 2^-24 below
+// 0.17. The sums get 2^14 and the matrix's factor back. Ring: a group is 128 columns (two chunks,
+// 1 KB a warp), kF4Stages of them; each lane copies its own 4 bytes of the group's scales into a
+// ring of their own (kTcSmemF4). The chain (TcChain) works as in tc_tile, its groups being these.
+template <bool TWO, bool XC, class XRow, class Out>
+__device__ __forceinline__ void tc_tile_f4(const void *__restrict__ W, int M, int64_t K, int64_t N, int64_t blk,
+                                           void *smem, XRow xrow, Out out, TcChain *ch) {
+    constexpr int CK = 2, SLOT = CK * 32, STG = kF4Stages;  // chunks per group; uint4 per ring slot
+    static_assert(STG * SLOT == kF4Stages * 64 && (STG & (STG - 1)) == 0, "ring slots wrap by masking");
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int64_t ntile = N / 16, tile = blk * kTcWarps + warp, count = K / 128, TB = K * 8;  // TB: code bytes per tile
+    const char *Wb = static_cast<const char *>(W);
+    // tiles past N read the last one, unwritten
+    auto tilep = [&](const void *Wm, int64_t T) -> const uint4 * {
+        return reinterpret_cast<const uint4 *>(static_cast<const char *>(Wm) + imin(T, ntile - 1) * TB) + lane;
+    };
+    auto tiles = [&](const void *Wm, int64_t T) -> const uint32_t * {  // the lane's scales of group 0 (K bytes a tile)
+        return reinterpret_cast<const uint32_t *>(static_cast<const char *>(Wm) + N * K / 2 + imin(T, ntile - 1) * K) + lane;
+    };
+    const float fac = 16384.0f * __ldg(reinterpret_cast<const float *>(Wb + N * K / 2 + N * K / 16));
+    const uint4 *wr = tilep(W, tile), *nwr = wr;
+    const uint32_t *sr = tiles(W, tile), *nsr = sr;
+    const int base = ch->slot;
+    const bool primed = ch->primed, pass = ch->next != nullptr && count >= STG - 1;
+    if (pass) {
+        const int64_t nt = ch->next_blk * kTcWarps + warp;
+        nwr = tilep(ch->next, nt), nsr = tiles(ch->next, nt);
+    }
+    uint4 *ring = static_cast<uint4 *>(smem) + warp * STG * SLOT;  // [slot][chunk][lane]
+    uint32_t *sring = reinterpret_cast<uint32_t *>(static_cast<uint4 *>(smem) + kTcWarps * STG * SLOT) + warp * STG * 32;
+    // The copies by running pointers and 32-bit shared addresses made once (recomputed from the group index,
+    // 64-bit, with the shared window from the CTA id, they were ~30 instructions of a group's ~200: ncu)
+    const uint32_t ring_s = static_cast<uint32_t>(__cvta_generic_to_shared(ring + lane));
+    const uint32_t sring_s = static_cast<uint32_t>(__cvta_generic_to_shared(sring + lane));
+    auto copy = [&](int slot, const uint4 *src, const uint32_t *ssrc) {  // a group (the lane's first piece of each) into a slot
+        const uint32_t d = ring_s + static_cast<uint32_t>(slot) * (SLOT * 16);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(d), "l"(src));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(d + 32 * 16), "l"(src + 32));
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(sring_s + static_cast<uint32_t>(slot) * 128), "l"(ssrc));
+    };
+    if (!primed) {
+#pragma unroll
+        for (int i = 0; i < STG - 1; ++i) {
+            if (i < count) copy((base + i) & (STG - 1), wr + CK * 32 * i, sr + 32 * i);
+            cp_async_commit();
+        }
+    }
+    pdl_wait();
+    if (ch->ready) wait_count(ch->ready, ch->need);
+    const bool ok0 = g < M, ok1 = TWO && g + 8 < M;
+    // x by running pointers; rows past M are not loaded (their sums are not written: no zeroing either)
+    const uint4 *xp0 = reinterpret_cast<const uint4 *>(xrow(ok0 ? g : 0) + 16 * t);
+    const uint4 *xp1 = TWO ? reinterpret_cast<const uint4 *>(xrow(ok1 ? g + 8 : 0) + 16 * t) : xp0;
+    float c0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, c1[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // tokens 0-7, 8-15
+    const uint4 *wn = wr + CK * 32 * (STG - 1), *pw = nwr;
+    const uint32_t *sn = sr + 32 * (STG - 1), *ps = nsr;
+    int wslot = (base + STG - 1) & (STG - 1), rslot = base & (STG - 1);
+    uint4 xa[4] = {}, xb[4] = {};  // (kept from group to group where not loaded)
+    for (int i = 0; i < count; ++i) {
+        if (i + STG - 1 < count) {
+            copy(wslot, wn, sn), wn += CK * 32, sn += 32;
+        } else if (pass) {
+            copy(wslot, pw, ps), pw += CK * 32, ps += 32;
+        }
+        wslot = (wslot + 1) & (STG - 1);
+        cp_async_commit();
+        cp_async_wait<STG - 1>();  // group i has landed
+        const uint4 *cur = ring + rslot * SLOT + lane;
+        const uint32_t s4 = sring[rslot * 32 + lane];  // (row A, row B) of chunk 0, then of chunk 1
+        rslot = (rslot + 1) & (STG - 1);
+        // [chunk][half of the lane's 32-byte run]: columns i 128 + 64 (h / 2) + 8 (h % 2) ..
+        if (ok0) xa[0] = ldx<XC>(xp0), xa[1] = ldx<XC>(xp0 + 1), xa[2] = ldx<XC>(xp0 + 8), xa[3] = ldx<XC>(xp0 + 9);
+        if (TWO && ok1) xb[0] = ldx<XC>(xp1), xb[1] = ldx<XC>(xp1 + 1), xb[2] = ldx<XC>(xp1 + 8), xb[3] = ldx<XC>(xp1 + 9);
+        xp0 += 16, xp1 += 16;
+#pragma unroll
+        for (int cc = 0; cc < CK; ++cc) {
+            const uint4 u = cur[cc * 32];
+            const uint32_t ww[4] = {u.x, u.y, u.z, u.w};
+            // rows A and B's scales in one conversion, then each in both halves (the same values: ~8 instructions
+            // a chunk were 3)
+            const uint32_t ab = e4m3x2_f16x2(s4 >> (16 * cc));
+            const uint32_t sa = __byte_perm(ab, 0u, 0x1010), sb = __byte_perm(ab, 0u, 0x3232);
+#pragma unroll
+            for (int st = 0; st < 4; ++st) {  // step st: x words 2st, 2st + 1 of the chunk's run
+                uint32_t a[4];
+                e2m1x8_f16x2(ww[st], a);
+                a[0] = f16x2_mul(a[0], sa), a[1] = f16x2_mul(a[1], sb), a[2] = f16x2_mul(a[2], sa), a[3] = f16x2_mul(a[3], sb);
+                const uint4 &va = xa[2 * cc + (st >> 1)];
+                mma_f16(c0, a[0], a[1], a[2], a[3], st & 1 ? va.z : va.x, st & 1 ? va.w : va.y);
+                if constexpr (TWO) {
+                    const uint4 &vb = xb[2 * cc + (st >> 1)];
+                    mma_f16(c1, a[0], a[1], a[2], a[3], st & 1 ? vb.z : vb.x, st & 1 ? vb.w : vb.y);
+                }
+            }
+        }
+    }
+    if (!pass) cp_async_wait<0>();
+    pdl_trigger();
+    if (tile < ntile) {
+        const int64_t n = tile * 16 + 2 * g;
+        if (2 * t < M) out(2 * t, n, c0[0] * fac, c0[2] * fac);
+        if (2 * t + 1 < M) out(2 * t + 1, n, c0[1] * fac, c0[3] * fac);
+        if (TWO && 2 * t + 8 < M) out(2 * t + 8, n, c1[0] * fac, c1[2] * fac);
+        if (TWO && 2 * t + 9 < M) out(2 * t + 9, n, c1[1] * fac, c1[3] * fac);
+    }
+    ch->slot = static_cast<int>((base + count) & (STG - 1));
+    ch->primed = pass;
+    __syncthreads();  // the rings are free for the next call
+}
+
+// FP8G's weights as the A operand (WF 10: the chained expert kernels, fp16 x rows, 16 rows a warp):
+// tc_tile_f4's structure over FP8G's row-major layout, read in place. A warp's 16 rows are its MMA
+// tile, rows 2g and 2g + 1 being the tile's rows g and g + 8 (so out() gets a row pair, as the GLU
+// wants); a lane takes 16 bytes of each of its two rows a 64-column group (one scale group each), the
+// tokens as B. One token fragment then feeds 16 weight rows: WF 6's tile (tokens as A) loaded each
+// x fragment for 8 rows, once for each of its two tiles, and stalled on those loads (long scoreboard).
+// Ring: a group is two chunks (1 KB a warp), kF4Stages of them. FP8G keeps a lane's scales as WF 6's
+// tile reads them: in a 256-column group, word t holds lane t's four sub-chunks' (byte q: columns
+// 64q + 16t ..); each lane copies its two rows' word with each group into a ring of its own
+// (kTcSmemF8) and takes byte (group % 4). The next group's x rows are loaded before this group's
+// MMAs. K a multiple of 64; rows fp8g_kp(K) bytes apart.
+template <bool TWO, bool XC, class XRow, class Out>
+__device__ __forceinline__ void tc_tile_f8(const void *__restrict__ W, int M, int64_t K, int64_t N, int64_t blk,
+                                           void *smem, XRow xrow, Out out, TcChain *ch) {
+    constexpr int CK = 2, SLOT = CK * 32, STG = kF4Stages;  // chunks per group (rows 2g, 2g + 1); uint4 per ring slot
+    static_assert(STG * SLOT == kF4Stages * 64 && (STG & (STG - 1)) == 0, "ring slots wrap by masking");
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int64_t ntile = N / 16, tile = blk * kTcWarps + warp, count = K / 64, KR = fp8g_kp(K);
+    const char *Wb = static_cast<const char *>(W);
+    // the lane's first 16 bytes of row 2g of tile T (row 2g + 1: KR bytes on); tiles past N read the last one, unwritten
+    auto rowp = [&](const void *Wm, int64_t T) -> const char * {
+        return static_cast<const char *>(Wm) + (imin(T, ntile - 1) * 16 + 2 * g) * KR + 16 * t;
+    };
+    // the lane's scale word of row 2g's first 256 columns (row 2g + 1: KR / 16 bytes on)
+    auto scalep = [&](const void *Wm, int64_t T) -> const char * {
+        return static_cast<const char *>(Wm) + N * KR + (imin(T, ntile - 1) * 16 + 2 * g) * (KR / 16) + 4 * t;
+    };
+    const float fac = __ldg(reinterpret_cast<const float *>(Wb + N * KR / 16 * 17));
+    const char *wr = rowp(W, tile), *sr = scalep(W, tile), *nwr = wr, *nsr = sr;
+    const int base = ch->slot;
+    const bool primed = ch->primed, pass = ch->next != nullptr && count >= STG - 1;
+    if (pass) {
+        const int64_t nt = ch->next_blk * kTcWarps + warp;
+        nwr = rowp(ch->next, nt), nsr = scalep(ch->next, nt);
+    }
+    uint4 *ring = static_cast<uint4 *>(smem) + warp * STG * SLOT;  // [slot][row][lane]
+    uint32_t *sring = reinterpret_cast<uint32_t *>(static_cast<uint4 *>(smem) + kTcWarps * STG * SLOT) + warp * STG * 64;
+    auto at = [&](int64_t i) { return ring + ((base + i) & (STG - 1)) * SLOT + lane; };
+    auto at_s = [&](int64_t i) { return sring + ((base + i) & (STG - 1)) * 64 + 2 * lane; };  // [slot][lane][row]
+    auto copy = [&](int64_t i, const char *src, const char *ssrc, int64_t a) {  // group a into group i's slot
+        uint4 *dst = at(i);
+        cp_async16(dst, src + 64 * a);
+        cp_async16(dst + 32, src + KR + 64 * a);
+        uint32_t *sd = at_s(i);
+        cp_async4(sd, ssrc + 16 * (a >> 2));
+        cp_async4(sd + 1, ssrc + KR / 16 + 16 * (a >> 2));
+    };
+    if (!primed) {
+#pragma unroll
+        for (int i = 0; i < STG - 1; ++i) {
+            if (i < count) copy(i, wr, sr, i);
+            cp_async_commit();
+        }
+    }
+    pdl_wait();
+    if (ch->ready) wait_count(ch->ready, ch->need);
+    const bool ok0 = g < M, ok1 = TWO && g + 8 < M;
+    const __half *x0 = ok0 ? xrow(g) + 16 * t : nullptr;
+    const __half *x1 = ok1 ? xrow(g + 8) + 16 * t : nullptr;
+    const uint4 z = make_uint4(0, 0, 0, 0);
+    uint4 xa[2], xb[2];  // this group's 16 columns of the lane's two tokens
+    auto load_x = [&](int64_t i, uint4 (&va)[2], uint4 (&vb)[2]) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            va[h] = ok0 ? ldx<XC>(reinterpret_cast<const uint4 *>(x0 + i * 64 + 8 * h)) : z;
+            vb[h] = TWO && ok1 ? ldx<XC>(reinterpret_cast<const uint4 *>(x1 + i * 64 + 8 * h)) : z;
+        }
+    };
+    if (count > 0) load_x(0, xa, xb);
+    float c0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, c1[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // tokens 0-7, 8-15
+    for (int64_t i = 0; i < count; ++i) {
+        if (i + STG - 1 < count) copy(i + STG - 1, wr, sr, i + STG - 1);
+        else if (pass) copy(i + STG - 1, nwr, nsr, i + STG - 1 - count);
+        cp_async_commit();
+        cp_async_wait<STG - 1>();  // group i has landed
+        uint4 na[2] = {z, z}, nb[2] = {z, z};
+        if (i + 1 < count) load_x(i + 1, na, nb);
+        const uint4 *cur = at(i);
+        const uint4 u0 = cur[0], u1 = cur[32];  // rows 2g, 2g + 1
+        const uint32_t *sw = at_s(i);
+        const int q = static_cast<int>(i & 3);
+        const uint32_t sa = e4m3x2_f16x2(((sw[0] >> (8 * q)) & 0xFFu) * 0x0101u), sb = e4m3x2_f16x2(((sw[1] >> (8 * q)) & 0xFFu) * 0x0101u);
+        const uint32_t wa[4] = {u0.x, u0.y, u0.z, u0.w}, wb[4] = {u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {  // step st: the lane's bytes 4st .. 4st + 3, x words 2st, 2st + 1
+            const uint32_t a0 = f16x2_mul(e4m3x2_f16x2(wa[st]), sa), a1 = f16x2_mul(e4m3x2_f16x2(wb[st]), sb);
+            const uint32_t a2 = f16x2_mul(e4m3x2_f16x2(wa[st] >> 16), sa), a3 = f16x2_mul(e4m3x2_f16x2(wb[st] >> 16), sb);
+            const uint4 &va = xa[st >> 1];
+            mma_f16(c0, a0, a1, a2, a3, st & 1 ? va.z : va.x, st & 1 ? va.w : va.y);
+            if constexpr (TWO) {
+                const uint4 &vb = xb[st >> 1];
+                mma_f16(c1, a0, a1, a2, a3, st & 1 ? vb.z : vb.x, st & 1 ? vb.w : vb.y);
+            }
+        }
+        xa[0] = na[0], xa[1] = na[1], xb[0] = nb[0], xb[1] = nb[1];
+    }
+    if (!pass) cp_async_wait<0>();
+    pdl_trigger();
+    if (tile < ntile) {
+        const int64_t n = tile * 16 + 2 * g;
+        if (2 * t < M) out(2 * t, n, c0[0] * fac, c0[2] * fac);
+        if (2 * t + 1 < M) out(2 * t + 1, n, c0[1] * fac, c0[3] * fac);
+        if (TWO && 2 * t + 8 < M) out(2 * t + 8, n, c1[0] * fac, c1[2] * fac);
+        if (TWO && 2 * t + 9 < M) out(2 * t + 9, n, c1[1] * fac, c1[3] * fac);
+    }
+    ch->slot = static_cast<int>((base + count) & (STG - 1));
+    ch->primed = pass;
+    __syncthreads();  // the rings are free for the next call
+}
+
 // XC: x rows written earlier in this kernel (ldx).
-template <int WF, bool TWO, bool BX, int NT = 1, bool XC = false, class XRow, class Out, class Chain = std::nullptr_t>
+// XS (WF 7 and 9, fp32 x rows): the block first writes x's M rows as fp16 into shared memory (as the
+// tile's f16x2 rounds them: the same bits), from which each lane reads its A fragments whole: the
+// rows were loaded and converted by every warp for every sub-chunk, ~a quarter of the tile's stalls.
+template <int WF, bool TWO, bool BX, int NT = 1, bool XC = false, bool XS = false, class XRow, class Out,
+          class Chain = std::nullptr_t>
 __device__ __forceinline__ void tc_tile(const void *__restrict__ W, int M, int64_t K, int64_t N, int S, int64_t blk,
                                         void *smem, XRow xrow, Out out, const float *__restrict__ bscale = nullptr,
                                         Chain ch = nullptr) {
@@ -446,21 +702,35 @@ __device__ __forceinline__ void tc_tile(const void *__restrict__ W, int M, int64
         static_assert(CH && BX, "int4 tiles: the chained expert kernels, 16-bit activations");
         tc_tile_i4<TWO, NT, XC>(W, M, K, N, blk, smem, xrow, out, bscale, ch);
         return;
+    } else if constexpr (WF == 8) {  // fp4: likewise
+        static_assert(CH && BX && NT == 2, "fp4 tiles: the chained expert kernels, fp16 activations, 16 rows a warp");
+        tc_tile_f4<TWO, XC>(W, M, K, N, blk, smem, xrow, out, ch);
+        return;
+    } else if constexpr (WF == 10) {  // FP8G, its weights as A: likewise
+        static_assert(CH && BX && NT == 2, "FP8G as A: the chained expert kernels, fp16 activations, 16 rows a warp");
+        tc_tile_f8<TWO, XC>(W, M, K, N, blk, smem, xrow, out, ch);
+        return;
     } else {
     static_assert((kTcStages & (kTcStages - 1)) == 0, "ring slots wrap by masking");
     constexpr int E = WT<WF>::kElem, P = 16 / E, GE = 16 * P;  // GE: elements per 256-byte row group
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int split = warp % S;
     const int64_t n0 = (blk * (kTcWarps / S) + warp / S) * 8 * NT;
-    const int64_t ngroup = K / GE;
+    const int64_t KR = WF == 6 ? fp8g_kp(K) : K;  // elements from a row to the next
+    const int64_t ngroup = KR / GE;
     // rows past N (the last block) read row N-1 and are never written
     auto rowp = [&](const void *Wm, int64_t r0) -> const uint4 * {  // the lane's first chunk, tile at row r0
-        return reinterpret_cast<const uint4 *>(static_cast<const char *>(Wm) + imin(r0 + g, N - 1) * K * E) + t;
+        return reinterpret_cast<const uint4 *>(static_cast<const char *>(Wm) + imin(r0 + g, N - 1) * KR * E) + t;
+    };
+    // FP8G: the lane's four scales of the row's first group (the next group's: 4 words on)
+    auto srow = [&](const void *Wm, int64_t r0) -> const uint32_t * {
+        return reinterpret_cast<const uint32_t *>(static_cast<const char *>(Wm) + N * KR + imin(r0 + g, N - 1) * (KR / 16)) + t;
     };
     constexpr int64_t gs = 16;  // 16-byte chunks from one 256-byte group of a row to the next
     const uint4 *wr[NT];
+    const uint32_t *sr[NT], *nsr[NT];
 #pragma unroll
-    for (int j = 0; j < NT; ++j) wr[j] = rowp(W, n0 + 8 * j);
+    for (int j = 0; j < NT; ++j) wr[j] = rowp(W, n0 + 8 * j), sr[j] = nsr[j] = WF == 6 ? srow(W, n0 + 8 * j) : nullptr;
     float c[NT][4];
 #pragma unroll
     for (int j = 0; j < NT; ++j) c[j][0] = c[j][1] = c[j][2] = c[j][3] = 0.0f;
@@ -486,19 +756,28 @@ __device__ __forceinline__ void tc_tile(const void *__restrict__ W, int M, int64
         if (pass) {
             const int64_t m0 = (ch->next_blk * kTcWarps + warp) * 8 * NT;
 #pragma unroll
-            for (int j = 0; j < NT; ++j) nwr[j] = rowp(ch->next, m0 + 8 * j);
+            for (int j = 0; j < NT; ++j) {
+                nwr[j] = rowp(ch->next, m0 + 8 * j);
+                if constexpr (WF == 6) nsr[j] = srow(ch->next, m0 + 8 * j);
+            }
         }
     }
     auto at = [&](int64_t i) { return ring + ((base + i) & (kTcStages - 1)) * 128 + lane; };  // group i's slot
+    // FP8G: group i's scales, a word a lane ([stage][lane], where S > 1 keeps its partials)
+    auto at_s = [&](int64_t i) {
+        return reinterpret_cast<uint32_t *>(red) + (warp * kTcStages + ((base + i) & (kTcStages - 1))) * 32 + lane;
+    };
     auto copy = [&](uint4 *dst, const uint4 *src) {
 #pragma unroll
         for (int q = 0; q < 4; ++q) cp_async16(dst + q * 32, src + 4 * q);
     };
     auto issue = [&](int64_t i) {  // group i: tile i % NT, row group split + (i / NT) * S
         copy(at(i), pick(wr, i) + gs * (split + i / NT * S));
+        if constexpr (WF == 6) cp_async4(at_s(i), pick(sr, i) + 4 * (split + i / NT * S));
     };
     auto issue_next = [&](int64_t i) {  // the next call's group i (< kTcStages - 1), after this call's
         copy(at(count + i), pick(nwr, i) + gs * (i / NT));
+        if constexpr (WF == 6) cp_async4(at_s(count + i), pick(nsr, i) + 4 * (i / NT));
     };
     if (!primed) {
 #pragma unroll
@@ -511,14 +790,36 @@ __device__ __forceinline__ void tc_tile(const void *__restrict__ W, int M, int64
     if constexpr (CH) {
         if (ch->ready) wait_count(ch->ready, ch->need);  // ... or while other blocks write x
     }
+    constexpr bool XSv = XS && (WF == 7 || WF == 9);
+    __half *xs = reinterpret_cast<__half *>(red + kTcWarps * 128);  // XSv: [M][K + 8]
+    if constexpr (XSv) {
+        // a thread's column of 4 in the rows, four rows' loads issued before any is converted (one
+        // load waited for at a time, with a division a load, was ~half the 8-row group's time)
+        const int64_t K4 = K / 4;
+        for (int64_t k4 = threadIdx.x; k4 < K4; k4 += blockDim.x)
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                float4 f[4];
+#pragma unroll
+                for (int m = 0; m < 4; ++m)
+                    if (m0 + m < M) f[m] = ldx<XC>(reinterpret_cast<const float4 *>(xrow(m0 + m) + 4 * k4));
+#pragma unroll
+                for (int m = 0; m < 4; ++m)
+                    if (m0 + m < M)
+                        *reinterpret_cast<uint2 *>(xs + (m0 + m) * (K + 8) + 4 * k4) = make_uint2(f16x2(f[m].x, f[m].y), f16x2(f[m].z, f[m].w));
+            }
+        __syncthreads();
+    }
     // x rows given as bf16 (rounded as the BX path rounds them): each 16-byte load is the A fragment
     using XP = decltype(xrow(0));
     constexpr bool XB = std::is_same_v<XP, const uint16_t *>;
     static_assert(!XB || (BX && WF == 1), "bf16 x rows: bf16 weights and activations only");
     // x rows given as fp16 (const __half *, clamped and rounded by their producer exactly as f16x2()
-    // does here): the e4m3 weights' fp16 MMAs take them as A fragments, no per-element work
+    // does here): the e4m3 and half-int8 weights' fp16 MMAs take them as A fragments, no
+    // per-element work
     constexpr bool XH = std::is_same_v<XP, const __half *>;
-    static_assert(!XH || (BX && (WF == 3 || WF == 4)), "fp16 x rows: e4m3 weights with 16-bit activations only");
+    static_assert(!XH || (BX && (WF == 3 || WF == 4 || WF == 6)) || WF == 9,
+                  "fp16 x rows: e4m3 weights with 16-bit activations, or half-int8 weights");
+    static_assert(WF != 6 || (XH && CH), "FP8G: the chained expert kernels, fp16 x rows");
     const bool ok0 = g < M, ok1 = TWO && g + 8 < M;
     const XP x0 = ok0 ? xrow(g) + t * P : nullptr;
     const XP x1 = ok1 ? xrow(g + 8) + t * P : nullptr;
@@ -532,6 +833,8 @@ __device__ __forceinline__ void tc_tile(const void *__restrict__ W, int M, int64
         cp_async_wait<kTcStages - 1>();  // group i has landed
         const int64_t a = split + i0 / NT * S;
         const uint4 *cur = at(i);
+        uint32_t sw = 0;  // FP8G: the lane's four scales of this group
+        if constexpr (WF == 6) sw = *at_s(i);
         float tt[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // FP8B: one K block's sums, before its scale
         float(&cc)[4] = WF == 4 ? tt : c[jt];
         auto fold = [&](int64_t kb) {  // FP8B: K block kb's sums, scaled, into the tile's
@@ -544,21 +847,35 @@ __device__ __forceinline__ void tc_tile(const void *__restrict__ W, int M, int64
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             if (WF == 4 && q == 2) fold(2 * a);
+            if constexpr (WF == 6) {
+                if (a * GE + q * 64 >= K) continue;  // past the row's columns: padding
+            }
             if constexpr (XH) {
                 // the lane's 16 elements of each row: 32 bytes, words (2j, 2j + 1) = MMA j's A
                 // k-slots, the same mapping as the converting path below
                 const uint4 z = make_uint4(0, 0, 0, 0);
                 const uint4 *pa = reinterpret_cast<const uint4 *>(x0 + a * GE + 4 * q * P);
                 const uint4 *pb = reinterpret_cast<const uint4 *>(x1 + a * GE + 4 * q * P);
-                const uint4 a0v = ok0 ? ldx<XC>(pa) : z, a1v = ok0 ? ldx<XC>(pa + 1) : z;
-                const uint4 b0v = TWO && ok1 ? ldx<XC>(pb) : z, b1v = TWO && ok1 ? ldx<XC>(pb + 1) : z;
+                // (FP8G: a lane whose 16 columns are past the row's reads no x: its weights are padding)
+                const bool lv = WF != 6 || a * GE + q * 64 + t * 16 < K;
+                const bool k0 = ok0 && lv, k1 = TWO && ok1 && lv;
+                const uint4 a0v = k0 ? ldx<XC>(pa) : z, a1v = k0 ? ldx<XC>(pa + 1) : z;
+                const uint4 b0v = k1 ? ldx<XC>(pb) : z, b1v = k1 ? ldx<XC>(pb + 1) : z;
                 const uint32_t A0[8] = {a0v.x, a0v.y, a0v.z, a0v.w, a1v.x, a1v.y, a1v.z, a1v.w};
                 const uint32_t A1[8] = {b0v.x, b0v.y, b0v.z, b0v.w, b1v.x, b1v.y, b1v.z, b1v.w};
                 const uint4 u = cur[q * 32];
                 const uint32_t ww[4] = {u.x, u.y, u.z, u.w};
                 uint32_t wh[8];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) wh[2 * i] = e4m3x2_f16x2(ww[i]), wh[2 * i + 1] = e4m3x2_f16x2(ww[i] >> 16);
+                for (int i = 0; i < 4; ++i) {
+                    if constexpr (WF == 9) i8x4_f16x2(ww[i], wh[2 * i], wh[2 * i + 1]);  // (bytes 0, 1 then 2, 3, as below)
+                    else wh[2 * i] = e4m3x2_f16x2(ww[i]), wh[2 * i + 1] = e4m3x2_f16x2(ww[i] >> 16);
+                }
+                if constexpr (WF == 6) {
+                    const uint32_t s2 = e4m3x2_f16x2(((sw >> (8 * q)) & 0xFFu) * 0x0101u);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) wh[i] = f16x2_mul(wh[i], s2);
+                }
 #pragma unroll
                 for (int j = 0; j < 4; ++j) mma_f16(cc, A0[2 * j], A1[2 * j], A0[2 * j + 1], A1[2 * j + 1], wh[2 * j], wh[2 * j + 1]);
                 continue;
@@ -571,10 +888,60 @@ __device__ __forceinline__ void tc_tile(const void *__restrict__ W, int M, int64
                 mma_bf16(cc, xa.z, xb.z, xa.w, xb.w, u.z, u.w);
                 continue;
             } else {
+            if constexpr (XSv) {
+                // the lane's P elements of rows g and g + 8 as fp16, P / 2 words: words (2j, 2j + 1)
+                // are MMA j's A registers for k-slots (2t, 2t + 1) and (2t + 8, 2t + 9)
+                const uint4 u = cur[q * 32];
+                uint32_t wv[P / 2], ra[P / 2], rb[P / 2];
+                if constexpr (WF == 7) {
+                    wv[0] = u.x, wv[1] = u.y, wv[2] = u.z, wv[3] = u.w;
+                } else {
+                    const uint32_t ww[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) i8x4_f16x2(ww[i], wv[2 * i], wv[2 * i + 1]);
+                }
+                const int64_t kb = a * GE + 4 * q * P + t * P;
+#pragma unroll
+                for (int h = 0; h < P / 8; ++h) {
+                    const uint4 va = ok0 ? *reinterpret_cast<const uint4 *>(xs + g * (K + 8) + kb + 8 * h) : make_uint4(0, 0, 0, 0);
+                    ra[4 * h] = va.x, ra[4 * h + 1] = va.y, ra[4 * h + 2] = va.z, ra[4 * h + 3] = va.w;
+                    if constexpr (TWO) {
+                        const uint4 vb = ok1 ? *reinterpret_cast<const uint4 *>(xs + (g + 8) * (K + 8) + kb + 8 * h) : make_uint4(0, 0, 0, 0);
+                        rb[4 * h] = vb.x, rb[4 * h + 1] = vb.y, rb[4 * h + 2] = vb.z, rb[4 * h + 3] = vb.w;
+                    } else {
+                        rb[4 * h] = rb[4 * h + 1] = rb[4 * h + 2] = rb[4 * h + 3] = 0;
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < P / 4; ++j) mma_f16(cc, ra[2 * j], rb[2 * j], ra[2 * j + 1], rb[2 * j + 1], wv[2 * j], wv[2 * j + 1]);
+                continue;
+            }
             float xa[P], xb[P];
             load_x<WF, P, XC>(xa, ok0 ? x0 + a * GE + 4 * q * P : nullptr, ok0);
             if constexpr (TWO) load_x<WF, P, XC>(xb, ok1 ? x1 + a * GE + 4 * q * P : nullptr, ok1);
-            if constexpr (BX) {
+            if constexpr (WF == 7 || WF == 9) {
+                // fp16 weights (in every mode): the 16 bytes are the B fragment; x rounded to fp16
+                // (clamped to its range) in the k-slots of the bf16 path below; fp16 MMAs, both
+                // operands exact in them. int8 read so (9): its codes to fp16 pairs (exact), the
+                // row scale on the sums (out)
+                const uint4 u = cur[q * 32];
+                uint32_t wv[P / 2];
+                if constexpr (WF == 7) {
+                    wv[0] = u.x, wv[1] = u.y, wv[2] = u.z, wv[3] = u.w;
+                } else {
+                    const uint32_t ww[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) i8x4_f16x2(ww[i], wv[2 * i], wv[2 * i + 1]);
+                }
+#pragma unroll
+                for (int j = 0; j < P / 4; ++j) {
+                    const uint32_t a0 = f16x2(xa[4 * j], xa[4 * j + 1]), a2 = f16x2(xa[4 * j + 2], xa[4 * j + 3]);
+                    uint32_t a1 = 0, a3 = 0;
+                    if constexpr (TWO) a1 = f16x2(xb[4 * j], xb[4 * j + 1]), a3 = f16x2(xb[4 * j + 2], xb[4 * j + 3]);
+                    mma_f16(cc, a0, a1, a2, a3, wv[2 * j], wv[2 * j + 1]);
+                }
+                continue;
+            } else if constexpr (BX) {
                 // MMA j takes the lane's elements 4j..4j+3: (4j, 4j+1) as k-slots (2t, 2t+1) and
                 // (4j+2, 4j+3) as (2t+8, 2t+9), the same for x and W. bf16 weights are already
                 // the B fragment.
@@ -650,9 +1017,20 @@ __device__ __forceinline__ void tc_tile(const void *__restrict__ W, int M, int64
                     for (int q = 1; q < S; ++q) c[0][i] += red[((warp + q) * 32 + lane) * 4 + i];
         }
     }
+    if constexpr (WF == 6) {
+        const float fac = __ldg(reinterpret_cast<const float *>(static_cast<const char *>(W) + N * KR / 16 * 17));
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) c[j][e] *= fac;
+    }
     if (split == 0) {
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
+            // (FP8G: N need not fill the block's tiles, and the experts' GLU epilogue checks no row)
+            if constexpr (WF == 6) {
+                if (n0 + 8 * j + 2 * t >= N) continue;
+            }
             if (g < M) out(g, n0 + 8 * j + 2 * t, c[j][0], c[j][1]);
             if (TWO && g + 8 < M) out(g + 8, n0 + 8 * j + 2 * t, c[j][2], c[j][3]);
         }
@@ -666,17 +1044,17 @@ __device__ __forceinline__ void tc_tile(const void *__restrict__ W, int M, int64
 }
 
 // y[m][n] = W[n] . x[m] (times the row scale for int8 / fp8)
-template <int WF, bool TWO, bool BX, typename XT = float>
+template <int WF, bool TWO, bool BX, typename XT = float, bool XS = false>
 __device__ __forceinline__ void tc_gemv_block(const void *__restrict__ W, const float *__restrict__ scale,
                                               const XT *__restrict__ x, int M, int64_t K, int64_t N,
                                               float *__restrict__ y, int64_t ldy, int64_t ldx, int S, int64_t blk,
                                               void *smem) {
-    tc_tile<WF, TWO, BX>(
+    tc_tile<WF, TWO, BX, 1, false, XS>(
         W, M, K, N, S, blk, smem, [&](int m) { return x + static_cast<int64_t>(m) * ldx; },
         [&](int m, int64_t n, float v0, float v1) {
             float *yr = y + static_cast<int64_t>(m) * ldy;
-            if (n < N) yr[n] = (WF == 2 || WF == 3) ? v0 * __ldg(scale + n) : v0;
-            if (n + 1 < N) yr[n + 1] = (WF == 2 || WF == 3) ? v1 * __ldg(scale + n + 1) : v1;
+            if (n < N) yr[n] = (WF == 2 || WF == 3 || WF == 9) ? v0 * __ldg(scale + n) : v0;
+            if (n + 1 < N) yr[n + 1] = (WF == 2 || WF == 3 || WF == 9) ? v1 * __ldg(scale + n + 1) : v1;
         });
 }
 
@@ -696,7 +1074,7 @@ int tc_split(int64_t rows, int64_t K, int E) {
 }
 
 // XB: x is bf16 (uint16_t); XH: x is fp16 (e4m3 weights, as x_to_f16_kernel rounds it); else fp32
-template <int WF, bool TWO, bool BX, bool XB = false, bool XH = false>
+template <int WF, bool TWO, bool BX, bool XB = false, bool XH = false, bool XS = false>
 __global__ void __launch_bounds__(kTcWarps * 32, 2)
     tc_gemv_kernel(const void *__restrict__ W, const float *__restrict__ scale, const void *__restrict__ xv, int M,
                    int64_t K, int64_t N, float *__restrict__ y, int64_t ldy, int64_t ldx, GemvBatch bt, int S) {
@@ -705,7 +1083,7 @@ __global__ void __launch_bounds__(kTcWarps * 32, 2)
     const XT *x = static_cast<const XT *>(xv) + static_cast<int64_t>(blockIdx.y) * bt.x;
     W = static_cast<const char *>(W) + static_cast<int64_t>(blockIdx.y) * bt.w * WT<WF>::kElem;
     y += static_cast<int64_t>(blockIdx.y) * bt.y;
-    tc_gemv_block<WF, TWO, BX, XT>(W, scale, x, M, K, N, y, ldy, ldx, S, blockIdx.x, tc_smem);
+    tc_gemv_block<WF, TWO, BX, XT, XS>(W, scale, x, M, K, N, y, ldy, ldx, S, blockIdx.x, tc_smem);
 }
 
 
@@ -727,7 +1105,8 @@ struct GemvJobs {
 
 // Jobs of 1-2 byte weights, each with its own split; every row is computed as in a single call.
 // XB: every job is bf16 weights with bf16 x; XH: every job is fp8 weights with fp16 x
-template <bool TWO, bool BX, bool XB = false, bool XH = false>
+// XS: every job fp16 or half-int8 weights (7, 9), x's rows staged as fp16 (tc_tile)
+template <bool TWO, bool BX, bool XB = false, bool XH = false, bool XS = false>
 __global__ void __launch_bounds__(kTcWarps * 32, 2) gemv_group_kernel(const __grid_constant__ GemvJobs jobs, int M) {
     extern __shared__ uint4 tc_smem[];
     int i = 0;
@@ -740,11 +1119,17 @@ __global__ void __launch_bounds__(kTcWarps * 32, 2) gemv_group_kernel(const __gr
     } else if constexpr (XB) {
         tc_gemv_block<1, TWO, true, uint16_t>(g.W, g.scale, static_cast<const uint16_t *>(g.x), M, g.K, g.N, g.y,
                                               g.ldy, g.K, g.split, blk, tc_smem);
+    } else if constexpr (XS) {
+        const float *x = static_cast<const float *>(g.x);
+        if (g.fmt == 9) tc_gemv_block<9, TWO, BX, float, true>(g.W, g.scale, x, M, g.K, g.N, g.y, g.ldy, g.K, g.split, blk, tc_smem);
+        else tc_gemv_block<7, TWO, BX, float, true>(g.W, g.scale, x, M, g.K, g.N, g.y, g.ldy, g.K, g.split, blk, tc_smem);
     } else {
         const float *x = static_cast<const float *>(g.x);
         switch (g.fmt) {
             case 1: tc_gemv_block<1, TWO, BX>(g.W, g.scale, x, M, g.K, g.N, g.y, g.ldy, g.K, g.split, blk, tc_smem); break;
             case 2: tc_gemv_block<2, TWO, BX>(g.W, g.scale, x, M, g.K, g.N, g.y, g.ldy, g.K, g.split, blk, tc_smem); break;
+            case 7: tc_gemv_block<7, TWO, BX>(g.W, g.scale, x, M, g.K, g.N, g.y, g.ldy, g.K, g.split, blk, tc_smem); break;
+            case 9: tc_gemv_block<9, TWO, BX>(g.W, g.scale, x, M, g.K, g.N, g.y, g.ldy, g.K, g.split, blk, tc_smem); break;
             default: tc_gemv_block<3, TWO, BX>(g.W, g.scale, x, M, g.K, g.N, g.y, g.ldy, g.K, g.split, blk, tc_smem); break;
         }
     }
@@ -757,7 +1142,7 @@ int gemv_rows_per_warp(int64_t rows, int sms) {
     return ceil_div(rows, 4 * kGemvWarps) * 10 >= int64_t{9} * sms ? 4 : 2;
 }
 
-int wfmt_bytes(WFmt f) { return f == WFmt::F32 ? 4 : f == WFmt::BF16 ? 2 : 1; }
+int wfmt_bytes(WFmt f) { return f == WFmt::F32 ? 4 : f == WFmt::BF16 || f == WFmt::F16 ? 2 : 1; }
 
 // The tensor-core path: 1-2 byte weights, rows a whole number of 256-byte groups, 16-byte x rows.
 bool gemv_tc_ok(const Weight &w, const float *x, int64_t ldx) {
@@ -792,12 +1177,13 @@ void launch_gemv(const Weight &w, const float *x, int M, float *y, int64_t ldy, 
 }
 
 
-template <int WF, bool TWO, bool BX, bool XB = false, bool XH = false>
+template <int WF, bool TWO, bool BX, bool XB = false, bool XH = false, bool XS = false>
 void launch_tc(const Weight &w, const void *x, int M, float *y, int64_t ldy, int64_t ldx, GemvBatch bt, int nbatch,
                cudaStream_t s) {
     const int S = tc_split(w.rows * nbatch, w.cols, WT<WF>::kElem);
     const dim3 grid(static_cast<unsigned>(ceil_div(w.rows, 8 * (kTcWarps / S))), static_cast<unsigned>(nbatch));
-    launch_pdl(tc_gemv_kernel<WF, TWO, BX, XB, XH>, grid, dim3(kTcWarps * 32), kTcSmem, s, w.data, w.scale, x, M, w.cols,
+    const size_t smem = kTcSmem + (XS ? tc_xs_bytes(M, w.cols) : 0);
+    launch_pdl(tc_gemv_kernel<WF, TWO, BX, XB, XH, XS>, grid, dim3(kTcWarps * 32), smem, s, w.data, w.scale, x, M, w.cols,
                w.rows, y, ldy, ldx, bt, S);
 }
 
@@ -821,6 +1207,20 @@ void dispatch_gemv(const Weight &w, const float *x, int M, float *y, int64_t ldy
         if (xh) {
             if (M > 8) launch_tc<3, true, true, false, true>(w, xh, M, y, ldy, w.cols, bt, 1, s);
             else launch_tc<3, false, true, false, true>(w, xh, M, y, ldy, w.cols, bt, 1, s);
+            return;
+        }
+    }
+    if constexpr (WF == 9) {  // x as fp16 rows already (where they do not fit the staging below)
+        if (xh) {
+            if (M > 8) launch_tc<9, true, false, false, true>(w, xh, M, y, ldy, w.cols, bt, 1, s);
+            else launch_tc<9, false, false, false, true>(w, xh, M, y, ldy, w.cols, bt, 1, s);
+            return;
+        }
+    }
+    if constexpr (WF == 7 || WF == 9) {  // x staged as fp16 where it fits (one matrix, rows ldx = K apart)
+        if (gemv_tc_ok(w, x, ldx) && nbatch == 1 && ldx == w.cols && tc_xs_bytes(M, w.cols) <= kTcXsMax) {
+            if (M > 8) launch_tc<WF, true, false, false, false, true>(w, x, M, y, ldy, ldx, bt, 1, s);
+            else launch_tc<WF, false, false, false, false, true>(w, x, M, y, ldy, ldx, bt, 1, s);
             return;
         }
     }

@@ -92,11 +92,13 @@ struct ModelArgs {
     /// Checkpoint directory (config.json + *.safetensors).
     #[arg(long)]
     model: PathBuf,
-    /// Storage of the large trunk matrices: bf16 (exact), int8 or fp8.
-    #[arg(long, default_value = "bf16", value_parser = parse_precision)]
-    trunk: Precision,
+    /// Storage of the large trunk matrices: bf16 (exact; the default), int8 or fp8. Inkling 2 on
+    /// CUDA: int8 by default.
+    #[arg(long, value_parser = parse_precision)]
+    trunk: Option<Precision>,
     /// Storage of the lm_head: bf16 (default) or int8 / fp8. A tied head is otherwise a bf16 copy
     /// of the embedding table (Qwen3-4B: 0.78 GB, 18% of a decode step's bytes on an 8 GB GPU).
+    /// Inkling 2 on CUDA: as its trunk by default.
     #[arg(long, value_parser = parse_precision)]
     head: Option<Precision>,
     /// Concurrent sequences.
@@ -110,9 +112,11 @@ struct ModelArgs {
     page: usize,
     /// Tokens per engine step (decodes plus prefill chunks). Larger steps prefill long prompts
     /// in fewer, longer steps (vLLM's default is 2048, 8192 on 80 GB GPUs); the executor's
-    /// workspace grows with it, which comes out of the budget for resident experts.
-    #[arg(long, default_value_t = 2048)]
-    step_tokens: usize,
+    /// workspace grows with it, which comes out of the budget for resident experts. Default:
+    /// 2048, and 8192 for Inkling 2 on CUDA (its experts resident; c=32 distinct prompts on an
+    /// H100: first token 492-518 -> ~404 ms, aggregate +4%).
+    #[arg(long)]
+    step_tokens: Option<usize>,
     /// How admission counts a request's output still to come: auto (optimistic with the prefix
     /// cache, worst-case otherwise), optimistic (estimated as SGLang does; a step that runs out of
     /// cache preempts the newest request, which resumes from its cached pages) or worst-case (all
@@ -398,11 +402,38 @@ fn spec_tokens(a: &ModelArgs, backend: &BackendKind) -> usize {
     a.spec_tokens.unwrap_or(if a.spec_model.is_some() || !backend.host_memory(a.device) { 8 } else { 0 })
 }
 
+/// Inkling 2 (its config's architecture) on the CUDA backend
+fn inkling_cuda(a: &ModelArgs, backend: &BackendKind) -> bool {
+    *backend == BackendKind::CUDA
+        && std::fs::read_to_string(a.model.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .is_some_and(|v| fullm::models::detect_arch(&v).is_ok_and(|arch| arch == "inkling2_loop"))
+}
+
+/// Tokens per engine step: --step-tokens, else its default (see the flag)
+fn step_tokens(a: &ModelArgs, backend: &BackendKind) -> usize {
+    a.step_tokens.unwrap_or(if inkling_cuda(a, backend) { 8192 } else { 2048 })
+}
+
+/// The trunk's and the lm_head's formats: the flags, else bf16 (the head: None), except Inkling 2
+/// on CUDA, whose dense matrices and head default to int8 (the tiles read the codes as fp16 pairs:
+/// a 1-row step 6.43 -> 6.10 ms on an H100) and whose head follows an explicit --trunk.
+fn dense_formats(a: &ModelArgs, backend: &BackendKind) -> (Precision, Option<Precision>) {
+    if !inkling_cuda(a, backend) {
+        return (a.trunk.unwrap_or(Precision::Bf16), a.head);
+    }
+    let trunk = a.trunk.unwrap_or(Precision::Int8);
+    (trunk, a.head.or(Some(trunk)))
+}
+
 fn load_opts(a: &ModelArgs) -> LoadOptions {
     let backend = a.backend.clone().unwrap_or_else(BackendKind::auto);
     let spec_tokens = spec_tokens(a, &backend);
+    let (trunk, head) = dense_formats(a, &backend);
+    let step_tokens = step_tokens(a, &backend);
     LoadOptions {
-        trunk: a.trunk,
+        trunk,
         max_seqs: a.max_seqs,
         cache_tokens: a.cache_tokens,
         page: a.page,
@@ -410,7 +441,7 @@ fn load_opts(a: &ModelArgs) -> LoadOptions {
         device: a.device,
         state_dtype: a.state_dtype,
         kv_dtype: a.kv_dtype,
-        step_tokens: a.step_tokens,
+        step_tokens,
         // a step's rows: every decode, every draft (within spec_step_tokens), a row per prompt chunk
         max_rows: a.max_seqs.max(64).max(if spec_tokens > 0 { a.spec_step_tokens + a.max_seqs } else { 0 }),
         max_context: a.max_context,
@@ -423,10 +454,11 @@ fn load_opts(a: &ModelArgs) -> LoadOptions {
         lora_merge: a.lora_merge.clone(),
         max_loras: a.max_loras.max(a.loras.len()),
         max_lora_rank: a.max_lora_rank,
-        head: a.head,
+        head,
         no_cuda_graphs: a.no_cuda_graphs,
         bf16_activations: a.activations == fullm::models::Activations::Bf16,
         no_prefix_cache: a.no_prefix_cache,
+        no_draft_head: spec_tokens == 0 || a.spec_eagle_tokens == 0,
         host_cache_tokens: a.host_cache_tokens,
         host_copy_lag: 0,
         spec_model: a.spec_model.clone(),
@@ -471,7 +503,7 @@ fn start(a: &ModelArgs) -> Result<(fullm::runtime::EngineHandle, Arc<dyn Tokeniz
     let engine = Engine::new(
         model,
         EngineConfig {
-            step_tokens: a.step_tokens,
+            step_tokens: opts.step_tokens,
             admission: a.admission,
             conservativeness: a.schedule_conservativeness,
             prefill_order: a.prefill_order,

@@ -158,6 +158,7 @@ public:
         bind();
         SK_CUDA(cudaStreamSynchronize(s_), "sync");
     }
+    void *native_stream() override { return s_; }
     void *record_event() override {
         bind();
         cudaEvent_t ev;

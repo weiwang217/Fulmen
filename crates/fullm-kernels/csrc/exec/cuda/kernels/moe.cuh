@@ -228,53 +228,62 @@ __global__ void __launch_bounds__(kTcWarps * 32, 2)
 
 // The expert slots a call can have (moe_experts rejects more than 1024 experts).
 constexpr int kMoeMaxSlots = 1024;
+// The tile passes the fused kernel's counters cover (MoeLists::maxt(); more: the two kernels)
+constexpr int kMoeMaxPasses = 4096;
 
 // Gate/up and down as one persistent kernel (the two above, back to back, cost ~14 us of launch,
-// list lookups, ring fill and tail each per layer). Item gi < n1 is gate/up item gi (expert
-// gi / bpe1, row block gi % bpe1), the rest are down items in the same order. A down item reads
-// its expert's GLU rows, which that expert's bpe1 gate/up items write: each raises done[u] when
-// finished (after tc_tile's closing barrier), and the down item waits for bpe1 once its first
-// weight groups are in flight (TcChain::ready). Blocks take their items in increasing order and
-// every gate/up item precedes every down item, so no item a down item waits for is itself
-// waiting: with the whole grid resident (it is sized to the resident capacity) nothing
-// deadlocks. The last down item of an expert zeroes its two counters for the next call. The
-// tiles, their k order and their epilogues are the two kernels': the same bits.
+// list lookups, ring fill and tail each per layer). Its items are the call's tile passes (MoeLists:
+// at most kTcPass pairs of one expert, an expert with more having several) times row blocks: item
+// gi < n1 is gate/up item gi (pass gi / bpe1, row block gi % bpe1), the rest are down items, dn
+// consecutive row blocks of a pass each (ipd = ceil(bpe2 / dn) a pass). The host picks dn so that
+// a down item streams about a gate/up item's bytes; the blocks take the items round-robin, so each
+// streams about the same bytes. (Items of whole experts, an expert's passes one after another on
+// one block, and down items of one row block left the last blocks ~25% after the median at 32
+// rows.) A down item reads its pass's GLU rows, which that pass's bpe1 gate/up items write: each
+// raises done[q] when finished (after tc_tile's closing barrier), and the down item waits for bpe1
+// once its first weight groups are in flight (TcChain::ready). Blocks take their items in
+// increasing order and every gate/up item precedes every down item, so no item a down item waits
+// for is itself waiting: with the whole grid resident (it is sized to the resident capacity)
+// nothing deadlocks. The last down item of a pass zeroes its two counters for the next call. The
+// tiles, their k order and their epilogues are the two kernels': the same bits. (Without the tiles'
+// closing barriers, a count a warp: no faster.)
 struct MoeFItem {
     const void *data;
     const float *scale;
-    int32_t b0, b1;  // the expert's pairs: plist[b0 .. b1)
-    int u, rb;       // the expert's list index, the item's row block
+    int32_t b0, m;  // the pass's pairs: plist[b0 .. b0 + m)
+    int q, rb;      // the tile pass, the item's (first) row block
 };
-__device__ __forceinline__ MoeFItem moe_fitem(int gi, MoeLists L, const Backend::ExpertW *table, int bpe1, int bpe2,
-                                              int n1) {
+__device__ __forceinline__ MoeFItem moe_fitem(int gi, MoeLists L, const Backend::ExpertW *table, int bpe1, int ipd,
+                                              int dn, int n1) {
     const bool down = gi >= n1;
-    const int r = down ? gi - n1 : gi, bpe = down ? bpe2 : bpe1, u = r / bpe;
-    const Backend::ExpertW &e = table[L.exps()[u]];
+    const int r = down ? gi - n1 : gi, per = down ? ipd : bpe1, q = r / per;
+    const Backend::ExpertW &e = table[L.tpass_e()[q]];
     const Weight &w = down ? e.w2 : e.w1;
-    return MoeFItem{w.data, w.scale, L.start()[u], L.start()[u + 1], u, r % bpe};
+    return MoeFItem{w.data, w.scale, L.tpass_b()[q], L.tpass_m()[q], q, (r % per) * (down ? dn : 1)};
 }
 
-// done: 2 * kMoeMaxSlots counters, zero between calls (per expert: gate/up items finished, down
-// items finished)
+// done: 2 * kMoeMaxPasses counters, zero between calls (per tile pass: gate/up items finished,
+// down items finished)
 template <int WF, bool BX, int NT, bool XH = false>
 __global__ void __launch_bounds__(kTcWarps * 32, 2)
     moe_tc_fused_kernel(float *contrib, void *scratch, const void *x, MoeLists L, int k, const float *wts,
                         const Backend::ExpertW *table, int64_t width, int64_t inter, int silu, float b1, float b2,
-                        int chain, unsigned *done) {
+                        int chain, unsigned *done, int dn) {
     extern __shared__ uint4 tc_smem[];
     __shared__ MoeFItem items[kMaxBlockItems];
     pdl_wait();
     const int32_t *plist = L.plist();
     const int bpe1 = static_cast<int>((2 * inter + 8 * kTcWarps * NT - 1) / (8 * kTcWarps * NT));
     const int bpe2 = static_cast<int>((width + 8 * kTcWarps * NT - 1) / (8 * kTcWarps * NT));
-    const int nu = L.meta[0], n1 = nu * bpe1, n = n1 + nu * bpe2;
+    const int ipd = (bpe2 + dn - 1) / dn;
+    const int nq = *L.tpasses(), n1 = nq * bpe1, n = n1 + nq * ipd;
     const int bi = static_cast<int>(blockIdx.x), gd = static_cast<int>(gridDim.x);
     const int mine = n > bi ? (n - bi + gd - 1) / gd : 0;
     for (int j = threadIdx.x; j < min(mine, kMaxBlockItems); j += blockDim.x)
-        items[j] = moe_fitem(bi + j * gd, L, table, bpe1, bpe2, n1);
+        items[j] = moe_fitem(bi + j * gd, L, table, bpe1, ipd, dn, n1);
     __syncthreads();
-    auto item = [&](int j) { return j < kMaxBlockItems ? items[j] : moe_fitem(bi + j * gd, L, table, bpe1, bpe2, n1); };
-    unsigned *done1 = done, *done2 = done + kMoeMaxSlots;
+    auto item = [&](int j) { return j < kMaxBlockItems ? items[j] : moe_fitem(bi + j * gd, L, table, bpe1, ipd, dn, n1); };
+    unsigned *done1 = done, *done2 = done + kMoeMaxPasses;
     // the block's gate/up items come first (gi < n1), then its down items: two loops, so the
     // phases' live values do not add up (one loop over both had the fp8b kernel spilling)
     const int mine1 = n1 > bi ? min(mine, (n1 - bi + gd - 1) / gd) : 0;
@@ -282,51 +291,44 @@ __global__ void __launch_bounds__(kTcWarps * 32, 2)
     for (int j = 0; j < mine1; ++j) {
         const MoeFItem w = item(j);
         const float *bs = (WF == 4 || WF == 5) ? w.scale : nullptr;
+        const int32_t *ps = plist + w.b0;
         ch.ready = nullptr;
-        for (int32_t b = w.b0; b < w.b1; b += 16) {
-            const int mt = min(16, w.b1 - b);
-            const int32_t *ps = plist + b;
-            ch.next = nullptr;  // the next call: this item's next 16 pairs, else the next gate/up item
-            if (chain & 1) {
-                if (b + 16 < w.b1) {
-                    ch.next = w.data, ch.next_blk = w.rb;
-                } else if (j + 1 < mine1) {
-                    const MoeFItem v = item(j + 1);
-                    if (v.b0 < v.b1) ch.next = v.data, ch.next_blk = v.rb;
-                }
-            }
-            auto xrow = [&](int m) {
-                if constexpr (XH) return static_cast<const __half *>(x) + static_cast<int64_t>(ps[m] / k) * width;
-                else return static_cast<const float *>(x) + static_cast<int64_t>(ps[m] / k) * width;
-            };
-            auto out = [&](int m, int64_t nn, float v0, float v1) {
-                const float gv = (WF == 2 || WF == 3) ? v0 * __ldg(w.scale + nn) : v0;
-                const float uv = (WF == 2 || WF == 3) ? v1 * __ldg(w.scale + nn + 1) : v1;
-                const float g = silu ? gv * sigm(gv) * uv : b1 * tanhf(gv / b1) * sigm(gv) * (b2 * tanhf(uv / b2));
-                const int64_t at = static_cast<int64_t>(ps[m]) * inter + nn / 2;
-                if constexpr (XH) static_cast<__half *>(scratch)[at] = f16c(g);
-                else static_cast<float *>(scratch)[at] = g;
-            };
-            if (mt > 8) tc_tile<WF, true, BX, NT>(w.data, mt, width, 2 * inter, 1, w.rb, tc_smem, xrow, out, bs, &ch);
-            else tc_tile<WF, false, BX, NT>(w.data, mt, width, 2 * inter, 1, w.rb, tc_smem, xrow, out, bs, &ch);
+        ch.next = nullptr;  // the next call: the next gate/up item
+        if ((chain & 1) && j + 1 < mine1) {
+            const MoeFItem v = item(j + 1);
+            ch.next = v.data, ch.next_blk = v.rb;
         }
+        auto xrow = [&](int m) {
+            if constexpr (XH) return static_cast<const __half *>(x) + static_cast<int64_t>(ps[m] / k) * width;
+            else return static_cast<const float *>(x) + static_cast<int64_t>(ps[m] / k) * width;
+        };
+        auto out = [&](int m, int64_t nn, float v0, float v1) {
+            const float gv = (WF == 2 || WF == 3) ? v0 * __ldg(w.scale + nn) : v0;
+            const float uv = (WF == 2 || WF == 3) ? v1 * __ldg(w.scale + nn + 1) : v1;
+            const float g = silu ? gv * sigm(gv) * uv : b1 * tanhf(gv / b1) * sigm(gv) * (b2 * tanhf(uv / b2));
+            const int64_t at = static_cast<int64_t>(ps[m]) * inter + nn / 2;
+            if constexpr (XH) static_cast<__half *>(scratch)[at] = f16c(g);
+            else static_cast<float *>(scratch)[at] = g;
+        };
+        if (w.m > 8) tc_tile<WF, true, BX, NT>(w.data, w.m, width, 2 * inter, 1, w.rb, tc_smem, xrow, out, bs, &ch);
+        else tc_tile<WF, false, BX, NT>(w.data, w.m, width, 2 * inter, 1, w.rb, tc_smem, xrow, out, bs, &ch);
         // tc_tile ended with a block barrier: the block's GLU rows of this item are written
-        if (threadIdx.x == 0) red_release_gpu(done1 + w.u, 1u);
+        if (threadIdx.x == 0) red_release_gpu(done1 + w.q, 1u);
     }
     for (int j = mine1; j < mine; ++j) {
         const MoeFItem w = item(j);
         const float *bs = (WF == 4 || WF == 5) ? w.scale : nullptr;
-        ch.ready = done1 + w.u, ch.need = static_cast<unsigned>(bpe1);
-        for (int32_t b = w.b0; b < w.b1; b += 16) {
-            const int mt = min(16, w.b1 - b);
-            const int32_t *ps = plist + b;
-            ch.next = nullptr;  // the next call: this item's next 16 pairs, else the next down item
+        const int32_t *ps = plist + w.b0;
+        ch.ready = done1 + w.q, ch.need = static_cast<unsigned>(bpe1);
+        const int rbe = min(w.rb + dn, bpe2);
+        for (int rb = w.rb; rb < rbe; ++rb) {
+            ch.next = nullptr;  // the next call: this item's next row block, else the next down item
             if (chain & 1) {
-                if (b + 16 < w.b1) {
-                    ch.next = w.data, ch.next_blk = w.rb;
+                if (rb + 1 < rbe) {
+                    ch.next = w.data, ch.next_blk = rb + 1;
                 } else if (j + 1 < mine) {
                     const MoeFItem v = item(j + 1);
-                    if (v.b0 < v.b1) ch.next = v.data, ch.next_blk = v.rb;
+                    ch.next = v.data, ch.next_blk = v.rb;
                 }
             }
             auto xrow = [&](int m) {
@@ -339,13 +341,14 @@ __global__ void __launch_bounds__(kTcWarps * 32, 2)
                 if (nn < width) cr[nn] = wts[p] * ((WF == 2 || WF == 3) ? v0 * __ldg(w.scale + nn) : v0);
                 if (nn + 1 < width) cr[nn + 1] = wts[p] * ((WF == 2 || WF == 3) ? v1 * __ldg(w.scale + nn + 1) : v1);
             };
-            if (mt > 8) tc_tile<WF, true, BX, NT, true>(w.data, mt, inter, width, 1, w.rb, tc_smem, xrow, out, bs, &ch);
-            else tc_tile<WF, false, BX, NT, true>(w.data, mt, inter, width, 1, w.rb, tc_smem, xrow, out, bs, &ch);
+            if (w.m > 8) tc_tile<WF, true, BX, NT, true>(w.data, w.m, inter, width, 1, rb, tc_smem, xrow, out, bs, &ch);
+            else tc_tile<WF, false, BX, NT, true>(w.data, w.m, inter, width, 1, rb, tc_smem, xrow, out, bs, &ch);
+            ch.ready = nullptr;  // the pass's GLU rows are complete
         }
-        // the last down item of the expert: every item of it is past its wait
-        if (threadIdx.x == 0 && atomicAdd(done2 + w.u, 1u) == static_cast<unsigned>(bpe2 - 1)) {
-            atomicExch(done1 + w.u, 0u);
-            atomicExch(done2 + w.u, 0u);
+        // the last down item of the pass: every item of it is past its wait
+        if (threadIdx.x == 0 && atomicAdd(done2 + w.q, 1u) == static_cast<unsigned>(ipd - 1)) {
+            atomicExch(done1 + w.q, 0u);
+            atomicExch(done2 + w.q, 0u);
         }
     }
 }

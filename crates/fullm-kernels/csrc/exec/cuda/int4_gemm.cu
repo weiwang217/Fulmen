@@ -35,9 +35,9 @@
 //
 // Epilogues, each warpgroup on its own. A warp's fragment rows g and g + 8 are matrix rows 16T + 2g
 // and 16T + 2g + 1: gate and up of one GLU output (w1 is interleaved) or two adjacent outputs (w2).
-// gate/up: the GLU in fp32, to fp16, staged in shared memory as [token][64] in chunk order (a
-// warpgroup's 128 rows give one 64-column chunk of the down GEMM's activations), then 128-byte
-// rows out. down: bf16 pairs staged as [token][128] per half tile, then 256-byte rows out. Rows
+// gate/up: per 32 tokens the fp32 sums staged in shared memory in chunk order (a warpgroup's 128
+// rows give one 64-column chunk of the down GEMM's activations), then the GLU in a rolled loop,
+// to fp16, 128-byte rows out (the code stays small: see consume). down: bf16 pairs staged as [token][128] per half tile, then 256-byte rows out. Rows
 // past the pass's tokens are not written.
 
 #include "int4_gemm.h"
@@ -65,21 +65,51 @@ namespace {
 constexpr int kTM = 256;  // weight rows per tile: two consumer warpgroups x two 64-row blocks
 constexpr int kTN = 128;  // tokens per tile: one pass (cuda_backend.cu's kGeRows)
 constexpr int kKG = 128;  // columns per stage: one scale group
-constexpr int kStages = 4;
 constexpr int kXBytes = kTN * kKG * 2;       // two 64-column TMA boxes of 128 rows x 128 bytes
-constexpr int kWBytes = kTM * kKG / 2;       // sixteen 16-row tiles x two 512-byte chunks
 constexpr int kOutBytes = 2 * kTN * 64 * 2;  // gate/up's staging: per warpgroup, 128 tokens x 64 fp16
 // the producer warpgroup and two consumer warpgroups; setmaxnreg moves registers from the first to
 // the others (40 / 232), which hold two accumulators and two fragment sets each
 constexpr int kThreads = 384;
-constexpr size_t kSmem = 1024 + kStages * (kXBytes + kWBytes) + kOutBytes + 2 * kStages * sizeof(uint64_t) +
-                         kStages * 32;  // + the tile ring (TileInfo per stage)
 
 // The GLU's sigmoid on the fast intrinsics (ex2.approx and an approximate reciprocal, ~4
 // instructions against ~40 for expf and a correct division): ncu put the accurate form at ~19% of
 // the gate/up kernel's stall samples, in an epilogue the tensor cores sit out. Its ~1e-6 relative
 // error vanishes in the fp16 rounding of the result.
 __device__ __forceinline__ float sigm(float x) { return __fdividef(1.0f, 1.0f + __expf(-x)); }
+
+// The capped GLU b1 tanh(g / b1) sigmoid(g) b2 tanh(u / b2) (Inkling 2's experts: b1 = 4, b2 = 25) on
+// three special-function instructions, not ~8 (tanhf twice, the sigmoid, two correctly rounded
+// divisions). With e = exp(-2|x|), tanh|x| = (1 - e) / (1 + e) (below |x| = 1/16 the series, where
+// 1 - e cancels); exp(-|g|) is e1 squared when b1 = 4; one reciprocal serves the three quotients.
+// Relative error ~2e-6 against double (the fp16 output's half ulp is 4.9e-4).
+__device__ __forceinline__ float ex2a(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+__device__ __forceinline__ float rcpa(float x) {
+    float y;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+__device__ __forceinline__ float tanh_ser(float x) {
+    const float x2 = x * x;
+    return x * fmaf(x2, fmaf(x2, 2.0f / 15.0f, -1.0f / 3.0f), 1.0f);
+}
+__device__ __forceinline__ float glu_cap(float g, float u, float b1, float b2, float ib1, float ib2) {
+    constexpr float kL2e = 1.4426950408889634f;
+    const float ag = fabsf(g), au = fabsf(u);
+    const float e1 = ex2a(-2.0f * kL2e * ib1 * ag);           // exp(-2|g| / b1)
+    const float es = b1 == 4.0f ? e1 * e1 : ex2a(-kL2e * ag);  // exp(-|g|)
+    const float eu = ex2a(-2.0f * kL2e * ib2 * au);           // exp(-2|u| / b2)
+    const float A = 1.0f + e1, B = 1.0f + es, C = 1.0f + eu;
+    const float R = rcpa(A * B * C);
+    const float xg = g * ib1, xu = u * ib2;
+    const float tg = fabsf(xg) < 0.0625f ? tanh_ser(xg) : copysignf((1.0f - e1) * B * C * R, g);
+    const float tu = fabsf(xu) < 0.0625f ? tanh_ser(xu) : copysignf((1.0f - eu) * A * B * R, u);
+    const float sg = (g >= 0.0f ? 1.0f : es) * A * C * R;  // 1 / (1 + exp(-g))
+    return (b1 * tg) * sg * (b2 * tu);
+}
 
 // Position within its 64-column chunk at which column c of an activation row is stored: the
 // k-slot that meets column c in int4_group.h's fragments (see the top). Step s's slots 2t + e
@@ -114,6 +144,28 @@ __device__ __forceinline__ void int4x8_f16x2(uint32_t w, uint32_t (&h)[4]) {
 __device__ __forceinline__ uint32_t hmul2u(uint32_t a, __half2 b) {
     __half2 r = __hmul2(*reinterpret_cast<__half2 *>(&a), b);
     return *reinterpret_cast<uint32_t *>(&r);
+}
+// FP4G (kernels/formats.cuh's e2m1x8_f16x2, the decode tile's unpack; keep the two alike): one word of
+// E2M1 codes to its eight values times 2^-14 as the four f16x2 registers, in int4x8_f16x2's order
+__device__ __forceinline__ void e2m1x8_f16x2(uint32_t w, uint32_t (&h)[4]) {
+    h[0] = w & 0x8E008E00u;
+    h[1] = (w << 3) & 0x8E008E00u;
+    h[2] = ((w << 9) & 0x0E000E00u) | ((w << 2) & 0x80008000u);
+    h[3] = ((w << 6) & 0x0E000E00u) | ((w << 1) & 0x80008000u);
+}
+// an e4m3 byte as both halves of an f16x2 (exact)
+__device__ __forceinline__ __half2 e4m3_h2(uint32_t byte) {
+    uint32_t out;
+    const unsigned short in = static_cast<unsigned short>((byte & 0xFFu) * 0x0101u);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(in));
+    return *reinterpret_cast<const __half2 *>(&out);
+}
+// the two e4m3 of the low 16 bits (byte 0 the lower k) as an f16x2 (exact)
+__device__ __forceinline__ uint32_t e4m3x2_u(uint32_t pair) {
+    uint32_t out;
+    const unsigned short in = static_cast<unsigned short>(pair & 0xFFFFu);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(in));
+    return out;
 }
 
 // ---------------------------------------------------------------- sm90 primitives
@@ -236,22 +288,55 @@ struct Params {
     int silu;
     float b1, b2;
     int small;  // passes of <= 64 / 32 tokens on 64- / 32-token tiles (else every tile 128)
+    int out32;  // down: fp32 rows (else bf16)
+    float ib1 = 0.0f, ib2 = 0.0f;  // the capped GLU's 1 / b1, 1 / b2
 };
+
+// The weight formats (template WF): 5 INT4G (int4_group.h; scales fp32 [K / 128][N] in Weight::scale),
+// 8 FP4G (backend.h: E2M1 codes in the same fragment order, then an e4m3 scale per row per 16
+// columns inside the matrix, then the factor; a lane's 16 columns of a chunk share a scale, so the
+// scales change with the half stage, not the stage). FP4G's values come times 2^-14: the epilogue
+// multiplies the sums by 2^14 and the factor. 9 FP8F (backend.h: e4m3 values in that order at 8 bits,
+// FP4G's scales and factor): a stage's weights are twice the bytes, so three stages fit, not four.
+constexpr int kInt4 = 5, kFp4 = 8, kFp8 = 9;
+template <int WF>
+struct Cfg {
+    static constexpr int stages = WF == kFp8 ? 3 : 4;
+    static constexpr int wbytes = WF == kFp8 ? kTM * kKG : kTM * kKG / 2;  // a stage's weights: sixteen 16-row tiles
+    static constexpr int tbytes = wbytes / 16;                              // ... one tile's: two 64-column chunks
+    static constexpr int tmul = WF == kFp8 ? 16 : 8;                        // a tile's bytes per column of K
+    static constexpr size_t smem = 1024 + stages * (kXBytes + wbytes) + kOutBytes + 2 * stages * sizeof(uint64_t) + stages * 32;
+};
+static_assert(Cfg<kFp8>::smem <= 232448, "three FP8F stages fit the shared memory");
 
 // A tile's tokens: its pass's m rounded up to 32, 64 or 128 (the producer and the consumers agree)
 __device__ __forceinline__ int tile_tokens(int m, int small) { return !small || m > 64 ? 128 : m > 32 ? 64 : 32; }
 
 // One consumer warpgroup's half stage (one 64-column chunk: k16 steps 4h .. 4h + 3) for its two
 // 64-row blocks: the lanes' words of the chunk to A fragments, scaled.
+template <int WF>
 __device__ __forceinline__ void frags(const uint8_t *wstage, const int (&lt)[2], int lane, int h, const __half2 (&sa)[2],
                                       const __half2 (&sb)[2], uint32_t (&a)[2][4][4]) {
 #pragma unroll
     for (int b = 0; b < 2; ++b) {
-        const uint4 u = reinterpret_cast<const uint4 *>(wstage + lt[b] * 1024 + h * 512)[lane];
+        if constexpr (WF == kFp8) {  // the lane's 32 bytes: step st's row A word, then row B's
+            const uint4 *src = reinterpret_cast<const uint4 *>(wstage + lt[b] * Cfg<WF>::tbytes + h * (Cfg<WF>::tbytes / 2)) + 2 * lane;
+            const uint4 u0 = src[0], u1 = src[1];
+            const uint32_t ww[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                const uint32_t wa = ww[2 * st], wb = ww[2 * st + 1];
+                a[b][st][0] = hmul2u(e4m3x2_u(wa), sa[b]), a[b][st][1] = hmul2u(e4m3x2_u(wb), sb[b]);
+                a[b][st][2] = hmul2u(e4m3x2_u(wa >> 16), sa[b]), a[b][st][3] = hmul2u(e4m3x2_u(wb >> 16), sb[b]);
+            }
+            continue;
+        }
+        const uint4 u = reinterpret_cast<const uint4 *>(wstage + lt[b] * Cfg<WF>::tbytes + h * (Cfg<WF>::tbytes / 2))[lane];
         const uint32_t ww[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
         for (int st = 0; st < 4; ++st) {
-            int4x8_f16x2(ww[st], a[b][st]);
+            if constexpr (WF == kFp4) e2m1x8_f16x2(ww[st], a[b][st]);
+            else int4x8_f16x2(ww[st], a[b][st]);
             a[b][st][0] = hmul2u(a[b][st][0], sa[b]), a[b][st][1] = hmul2u(a[b][st][1], sb[b]);
             a[b][st][2] = hmul2u(a[b][st][2], sa[b]), a[b][st][3] = hmul2u(a[b][st][3], sb[b]);
         }
@@ -275,35 +360,54 @@ __device__ __forceinline__ uint8_t *cs_os(uint8_t *os, int c) { return os + c * 
 
 // One tile of NV tokens for consumer warpgroup c: the mainloop over its K stages, then the
 // epilogue (rows past m are not written). it: the stages consumed so far (all tiles).
-template <int NV>
+template <int NV, int WF>
 __device__ __forceinline__ void consume(const Params &p, const uint8_t *xs, const uint8_t *ws, uint8_t *os, uint32_t full0,
-                                        uint32_t empty0, int c, int tid, int &it, int r, int row0, int m, const float *wscale,
-                                        int nkg) {
+                                        uint32_t empty0, int c, int tid, int &it, int r, int row0, int m, const void *sc,
+                                        float fac, int nkg) {
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int lt[2] = {c * 8 + warp, c * 8 + 4 + warp};  // the warp's 16-row tile in each 64-row block
     float acc[2][NV / 2];
     uint32_t a0[2][4][4], a1[2][4][4];  // the two half stages' fragments: one is converted while the other's wgmmas run
+    // INT4G: rows 2g, 2g + 1's fp32 scales of each stage; FP4G: the lane's scale word of each stage
+    // (K bytes a 16-row tile, 128 a stage: rows A, B of chunk 0, then of chunk 1)
+    const float *wscale = static_cast<const float *>(sc);
     const float *srow0 = wscale + r * kTM + lt[0] * 16 + 2 * g, *srow1 = wscale + r * kTM + lt[1] * 16 + 2 * g;
+    const uint32_t *sw0 = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(sc) +
+                                                             static_cast<int64_t>(r * (kTM / 16) + lt[0]) * p.K) + lane;
+    const uint32_t *sw1 = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(sc) +
+                                                             static_cast<int64_t>(r * (kTM / 16) + lt[1]) * p.K) + lane;
     int prev = -1;  // the stage whose second half may still run
+    // FP4G / FP8F: each stage's scale words loaded a stage ahead (read as the stage starts, they were the
+    // kernel's main stall at ~1700 tokens: ncu long scoreboard, the conversions waiting on them)
+    uint32_t pw0 = 0, pw1 = 0;
+    if constexpr (WF != kInt4) pw0 = __ldg(sw0), pw1 = __ldg(sw1);
     for (int kg = 0; kg < nkg; ++kg, ++it) {
-        const int s = it % kStages;
-        const uint32_t ph = (it / kStages) & 1;
-        const int64_t so = static_cast<int64_t>(kg) * p.N;
-        const float2 sc0 = __ldg(reinterpret_cast<const float2 *>(srow0 + so));
-        const float2 sc1 = __ldg(reinterpret_cast<const float2 *>(srow1 + so));
-        const __half2 sa[2] = {__float2half2_rn(sc0.x), __float2half2_rn(sc1.x)};
-        const __half2 sb[2] = {__float2half2_rn(sc0.y), __float2half2_rn(sc1.y)};
+        const int s = it % Cfg<WF>::stages;
+        const uint32_t ph = (it / Cfg<WF>::stages) & 1;
+        __half2 sa0[2], sb0[2], sa1[2], sb1[2];  // the half stages' scales: rows A (2g), B (2g + 1) of each block
+        if constexpr (WF != kInt4) {  // (FP4G, FP8F)
+            const uint32_t w0 = pw0, w1 = pw1;
+            if (kg + 1 < nkg) pw0 = __ldg(sw0 + (kg + 1) * 32), pw1 = __ldg(sw1 + (kg + 1) * 32);
+            sa0[0] = e4m3_h2(w0), sb0[0] = e4m3_h2(w0 >> 8), sa1[0] = e4m3_h2(w0 >> 16), sb1[0] = e4m3_h2(w0 >> 24);
+            sa0[1] = e4m3_h2(w1), sb0[1] = e4m3_h2(w1 >> 8), sa1[1] = e4m3_h2(w1 >> 16), sb1[1] = e4m3_h2(w1 >> 24);
+        } else {
+            const int64_t so = static_cast<int64_t>(kg) * p.N;
+            const float2 sc0 = __ldg(reinterpret_cast<const float2 *>(srow0 + so));
+            const float2 sc1 = __ldg(reinterpret_cast<const float2 *>(srow1 + so));
+            sa0[0] = sa1[0] = __float2half2_rn(sc0.x), sa0[1] = sa1[1] = __float2half2_rn(sc1.x);
+            sb0[0] = sb1[0] = __float2half2_rn(sc0.y), sb0[1] = sb1[1] = __float2half2_rn(sc1.y);
+        }
         mbar_wait(full0 + 8 * s, ph);
-        const uint8_t *wstage = ws + s * kWBytes;
+        const uint8_t *wstage = ws + s * Cfg<WF>::wbytes;
         const uint32_t xa = smem_u32(xs + s * kXBytes);
-        frags(wstage, lt, lane, 0, sa, sb, a0);  // a0 is free: the last wait retired its wgmmas
+        frags<WF>(wstage, lt, lane, 0, sa0, sb0, a0);  // a0 is free: the last wait retired its wgmmas
         mmas<NV>(acc, a0, xa, kg == 0);
         if (prev >= 0) {  // the previous stage's second half has retired: a1 and that stage are free
             asm volatile("wgmma.wait_group.sync.aligned 1;" ::: "memory");
             fence_frag(a1);
             mbar_arrive_if(empty0 + 8 * prev, tid == 0);
         }
-        frags(wstage, lt, lane, 1, sa, sb, a1);
+        frags<WF>(wstage, lt, lane, 1, sa1, sb1, a1);
         mmas<NV>(acc, a1, xa + kXBytes / 2, false);
         asm volatile("wgmma.wait_group.sync.aligned 1;" ::: "memory");  // this stage's first half
         fence_frag(a0);
@@ -315,30 +419,73 @@ __device__ __forceinline__ void consume(const Params &p, const uint8_t *xs, cons
     fence_frag(a1);
     mbar_arrive_if(empty0 + 8 * prev, tid == 0);
     if (p.w1) {  // a warpgroup's 128 rows are 64 GLU outputs: one 64-column chunk of down's activations
-        __half *o = reinterpret_cast<__half *>(cs_os(os, c));  // [token][64], chunk order
-        named_sync(1 + c, 128);  // the staging is free: the warpgroup is past the last tile's copy-out
-#pragma unroll
-        for (int b = 0; b < 2; ++b) {
-            const int pos = chunk_pos((b * 4 + warp) * 8 + g);
-#pragma unroll
-            for (int n = 0; n < NV / 8; ++n) {
-#pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const float gv = acc[b][4 * n + e], uv = acc[b][4 * n + 2 + e];
-                    const float v = p.silu ? gv * sigm(gv) * uv
-                                           : p.b1 * tanhf(gv / p.b1) * sigm(gv) * (p.b2 * tanhf(uv / p.b2));
-                    o[(8 * n + 2 * t + e) * 64 + pos] = __float2half_rn(v);
-                }
-            }
-        }
-        named_sync(1 + c, 128);
+        // Per 32 tokens: the sums (gate, up) staged as fp32 [token 32][position 64][2] in down's chunk order
+        // (16-byte units XOR-swizzled by the token: two wavefronts a store, the minimum), then a rolled loop,
+        // a warp a token row and a lane two positions: the GLU and 4 bytes out (a warp's row 128 contiguous
+        // bytes). Unrolled over every sum (64 capped GLUs inline, ~35 KB of code fetched again each tile) the
+        // epilogue stalled on instruction fetch (ncu: no_instructions 49%) and took the gate/up kernel to
+        // 2.4x its SiLU time.
+        float *raw = reinterpret_cast<float *>(cs_os(os, c));
         const int ld = p.N / 2;  // inter
         __half *dst = static_cast<__half *>(p.out) + static_cast<int64_t>(row0) * ld + r * (kTM / 2) + c * 64;
-        for (int i = tid; i < NV * 8; i += 128) {  // NV rows x 8 uint4
-            const int row = i >> 3, part = i & 7;
-            if (row < m)
-                *reinterpret_cast<uint4 *>(dst + static_cast<int64_t>(row) * ld + part * 8) =
-                    reinterpret_cast<const uint4 *>(o)[i];
+        const int pos0 = chunk_pos((0 * 4 + warp) * 8 + g), pos1 = chunk_pos((1 * 4 + warp) * 8 + g);
+#pragma unroll
+        for (int ch = 0; ch < NV / 32; ++ch) {
+            named_sync(1 + c, 128);  // the staging is free: the last chunk's (tile's) reads are done
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                const int pos = b ? pos1 : pos0;
+#pragma unroll
+                for (int nn = 0; nn < 4; ++nn) {
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int n = 4 * ch + nn, tl = 8 * nn + 2 * t + e;  // (tl >> 1) & 3 == t: the swizzle
+                        *reinterpret_cast<::float2 *>(raw + tl * 128 + (((pos >> 1) ^ t) << 2) + ((pos & 1) << 1)) =
+                            make_float2(acc[b][4 * n + e], acc[b][4 * n + 2 + e]);
+                    }
+                }
+            }
+            named_sync(1 + c, 128);
+#pragma unroll 1
+            for (int i = 0; i < 8; ++i) {
+                const int tl = 4 * i + warp, tok = 32 * ch + tl;
+                const ::float4 v = *reinterpret_cast<const ::float4 *>(raw + tl * 128 + ((lane ^ ((tl >> 1) & 3)) << 2));
+                float g0 = v.x, u0 = v.y, g1 = v.z, u1 = v.w;
+                if constexpr (WF != kInt4) g0 *= fac, u0 *= fac, g1 *= fac, u1 *= fac;
+                const float r0 = p.silu ? g0 * sigm(g0) * u0 : glu_cap(g0, u0, p.b1, p.b2, p.ib1, p.ib2);
+                const float r1 = p.silu ? g1 * sigm(g1) * u1 : glu_cap(g1, u1, p.b1, p.b2, p.ib1, p.ib2);
+                if (tok < m) *reinterpret_cast<__half2 *>(dst + static_cast<int64_t>(tok) * ld + 2 * lane) = __floats2half2_rn(r0, r1);
+            }
+        }
+    } else if (p.out32) {  // down as fp32 rows: as below, [32 tokens][128] floats a part (the staging's 16 KB)
+        ::float2 *o = reinterpret_cast<::float2 *>(cs_os(os, c));
+        constexpr int TH = 32, H = NV / TH;
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            named_sync(1 + c, 128);
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                const int wd = (b * 4 + warp) * 8 + g;  // the lane's column pair within the 128
+#pragma unroll
+                for (int n = 0; n < TH / 8; ++n) {
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int tl = 8 * n + 2 * t + e, nn = h * (TH / 8) + n;
+                        float lo = acc[b][4 * nn + e], hi = acc[b][4 * nn + 2 + e];
+                        if constexpr (WF != kInt4) lo *= fac, hi *= fac;
+                        // a row: 32 chunks of 16 bytes (two column pairs each), XOR-swizzled by the token
+                        o[tl * 64 + ((((wd >> 1) ^ tl) & 31) << 1) + (wd & 1)] = make_float2(lo, hi);
+                    }
+                }
+            }
+            named_sync(1 + c, 128);
+            const int rows = min(TH, m - h * TH);
+            float *dst = static_cast<float *>(p.out) + static_cast<int64_t>(row0 + h * TH) * p.N + r * kTM + c * 128;
+            for (int i = tid; i < rows * 32; i += 128) {
+                const int row = i >> 5, part = i & 31;
+                *reinterpret_cast<uint4 *>(dst + static_cast<int64_t>(row) * p.N + part * 4) =
+                    reinterpret_cast<const uint4 *>(o)[row * 32 + ((part ^ row) & 31)];
+            }
         }
     } else {  // down: the warpgroup's 128 output columns staged as bf16 [64 tokens][128] (a half of
               // the tile at a time; 16-byte chunks XOR-swizzled by the token against bank conflicts),
@@ -357,7 +504,9 @@ __device__ __forceinline__ void consume(const Params &p, const uint8_t *xs, cons
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
                         const int tl = 8 * n + 2 * t + e, nn = h * (TH / 8) + n;  // token in the half, sums
-                        const __nv_bfloat162 v = __floats2bfloat162_rn(acc[b][4 * nn + e], acc[b][4 * nn + 2 + e]);
+                        float lo = acc[b][4 * nn + e], hi = acc[b][4 * nn + 2 + e];
+                        if constexpr (WF != kInt4) lo *= fac, hi *= fac;
+                        const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
                         o[tl * 64 + ((((wd >> 2) ^ tl) & 15) << 2) + (wd & 3)] = *reinterpret_cast<const uint32_t *>(&v);
                     }
                 }
@@ -381,25 +530,26 @@ __device__ __forceinline__ void consume(const Params &p, const uint8_t *xs, cons
 // down kernel's tile starts, ~5% of it); the producer resolves it anyway, ahead of time.
 struct TileInfo {
     int r, row0, m;
-    const float *wscale;
+    const void *sc;  // INT4G: Weight::scale; FP4G: the matrix's scales
+    float fac;       // FP4G: 2^14 times the matrix's factor
 };
 
 // NV: the tiles' tokens. With p.small, the launch for NV takes only the passes whose tile_tokens
 // is NV (one kernel per width: a kernel holding all three spilled and serialised its wgmmas);
 // without, every pass on 128. xmap: the activations' tensor map with boxes of NV rows.
-template <int NV>
+template <int NV, int WF>
 __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(const __grid_constant__ CUtensorMap xmap, const Params p) {
 #if SK_I4G
     extern __shared__ uint8_t smem_raw[];
     uint8_t *smem = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t{1023});
     uint8_t *xs = smem;                    // [stage][box 2][128 rows][128 bytes], swizzled
-    uint8_t *ws = xs + kStages * kXBytes;  // [stage][tile 16][chunk 2][lane 32][16 bytes]
-    uint8_t *os = ws + kStages * kWBytes;  // gate/up's staging: [warpgroup 2][token 128][64]
+    uint8_t *ws = xs + Cfg<WF>::stages * kXBytes;  // [stage][tile 16][chunk 2][lane 32][16 bytes (FP8F: 32)]
+    uint8_t *os = ws + Cfg<WF>::stages * Cfg<WF>::wbytes;  // gate/up's staging: [warpgroup 2][token 128][64]
     uint64_t *bars = reinterpret_cast<uint64_t *>(os + kOutBytes);
-    volatile TileInfo *tinfo = reinterpret_cast<volatile TileInfo *>(bars + 2 * kStages);  // [stage]
-    const uint32_t full0 = smem_u32(bars), empty0 = smem_u32(bars + kStages);
+    volatile TileInfo *tinfo = reinterpret_cast<volatile TileInfo *>(bars + 2 * Cfg<WF>::stages);  // [stage]
+    const uint32_t full0 = smem_u32(bars), empty0 = smem_u32(bars + Cfg<WF>::stages);
     if (threadIdx.x == 0) {
-        for (int s = 0; s < kStages; ++s) {
+        for (int s = 0; s < Cfg<WF>::stages; ++s) {
             mbar_init(full0 + 8 * s, 1);   // the producer's expect_tx (or its end-of-tiles arrive)
             mbar_init(empty0 + 8 * s, 2);  // one arrive per consumer warpgroup
         }
@@ -418,7 +568,7 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(const __grid_constant
         asm volatile("setmaxnreg.dec.sync.aligned.u32 40;");
         if (tid != 0) return;
         asm volatile("prefetch.tensormap [%0];" ::"l"(reinterpret_cast<uint64_t>(&xmap)) : "memory");
-        const int64_t tb = static_cast<int64_t>(p.K) * 8;  // bytes of a 16-row tile
+        const int64_t tb = static_cast<int64_t>(p.K) * Cfg<WF>::tmul;  // bytes of a 16-row tile
         int it = 0;
         for (int tile = blockIdx.x; tile < total; tile += gridDim.x) {
             int r, u, row0, m;
@@ -426,23 +576,36 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(const __grid_constant
             const Weight &w = p.w1 ? p.table[p.exps[u]].w1 : p.table[p.exps[u]].w2;
             const uint8_t *wt = static_cast<const uint8_t *>(w.data) + static_cast<int64_t>(r) * (kTM / 16) * tb;
             for (int kg = 0; kg < nkg; ++kg, ++it) {
-                const int s = it % kStages;
-                const uint32_t ph = (it / kStages) & 1, full = full0 + 8 * s;
+                const int s = it % Cfg<WF>::stages;
+                const uint32_t ph = (it / Cfg<WF>::stages) & 1, full = full0 + 8 * s;
                 mbar_wait(empty0 + 8 * s, ph ^ 1);
                 if (kg == 0) {  // the tile's first stage carries its description (released by the arrive below)
                     tinfo[s].r = r, tinfo[s].row0 = row0, tinfo[s].m = m;
-                    tinfo[s].wscale = w.scale;
+                    if constexpr (WF == kFp4) {
+                        const uint8_t *base = static_cast<const uint8_t *>(w.data);
+                        const int64_t codes = static_cast<int64_t>(p.N) * p.K / 2;
+                        tinfo[s].sc = base + codes;
+                        tinfo[s].fac = 16384.0f * __ldg(reinterpret_cast<const float *>(base + codes + codes / 8));
+                    } else if constexpr (WF == kFp8) {  // (the scales and factor after the values, FP4G's way)
+                        const uint8_t *base = static_cast<const uint8_t *>(w.data);
+                        const int64_t vals = static_cast<int64_t>(p.N) * p.K;
+                        tinfo[s].sc = base + vals;
+                        tinfo[s].fac = __ldg(reinterpret_cast<const float *>(base + vals + vals / 16));
+                    } else {
+                        tinfo[s].sc = w.scale, tinfo[s].fac = 1.0f;
+                    }
                 }
-                mbar_expect_tx(full, NV * kKG * 2 + kWBytes);
-                const uint32_t xd = smem_u32(xs + s * kXBytes), wd = smem_u32(ws + s * kWBytes);
+                mbar_expect_tx(full, NV * kKG * 2 + Cfg<WF>::wbytes);
+                const uint32_t xd = smem_u32(xs + s * kXBytes), wd = smem_u32(ws + s * Cfg<WF>::wbytes);
                 tma_load_2d(xd, &xmap, full, kg * kKG, row0);
                 tma_load_2d(xd + kXBytes / 2, &xmap, full, kg * kKG + 64, row0);
-                for (int i = 0; i < kTM / 16; ++i) bulk_load(wd + i * 1024, wt + i * tb + kg * 1024, 1024, full);
+                constexpr int TB = Cfg<WF>::tbytes;  // a tile's bytes of the stage
+                for (int i = 0; i < kTM / 16; ++i) bulk_load(wd + i * TB, wt + i * tb + kg * TB, TB, full);
             }
         }
         // the end: the next slot carries r = -1, its phase completed by a plain arrive
-        const int s = it % kStages;
-        mbar_wait(empty0 + 8 * s, ((it / kStages) & 1) ^ 1);
+        const int s = it % Cfg<WF>::stages;
+        mbar_wait(empty0 + 8 * s, ((it / Cfg<WF>::stages) & 1) ^ 1);
         tinfo[s].r = -1;
         mbar_arrive(full0 + 8 * s);
         return;
@@ -451,12 +614,12 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(const __grid_constant
     const int c = wg - 1;
     int it = 0;
     for (;;) {  // the producer's tiles in its order: wait for each one's first stage, read what it is
-        const int s = it % kStages;
-        mbar_wait(full0 + 8 * s, (it / kStages) & 1);
+        const int s = it % Cfg<WF>::stages;
+        mbar_wait(full0 + 8 * s, (it / Cfg<WF>::stages) & 1);
         const int r = tinfo[s].r;
         if (r < 0) break;
-        consume<NV>(p, xs, ws, os, full0, empty0, c, tid, it, r, tinfo[s].row0, tinfo[s].m,
-                    const_cast<const float *>(tinfo[s].wscale), nkg);
+        consume<NV, WF>(p, xs, ws, os, full0, empty0, c, tid, it, r, tinfo[s].row0, tinfo[s].m,
+                        const_cast<const void *>(tinfo[s].sc), tinfo[s].fac, nkg);
     }
 #endif
 }
@@ -471,6 +634,10 @@ __device__ __forceinline__ uint32_t pair_f16(const __half *p) { return *reinterp
 __device__ __forceinline__ uint32_t pair_f16(const uint16_t *p) {
     const uint32_t u = *reinterpret_cast<const uint32_t *>(p);
     return f16x2_of(__uint_as_float(u << 16), __uint_as_float(u & 0xFFFF0000u));
+}
+__device__ __forceinline__ uint32_t pair_f16(const float *p) {
+    const ::float2 v = *reinterpret_cast<const ::float2 *>(p);
+    return f16x2_of(v.x, v.y);
 }
 
 // A block per pair-list row (rows past the routed ones return): x's row of the pair's token as
@@ -550,11 +717,12 @@ int sm_count() {
     return n;
 }
 
+template <int WF>
 void run(const __half *act, int64_t rows, const Lists &L, const Backend::ExpertW *table, bool w1, int64_t N, int64_t K,
-         void *out, bool silu, float b1, float b2, cudaStream_t s) {
+         void *out, bool silu, float b1, float b2, bool out32, cudaStream_t s) {
     static const bool attr = [] {
-        for (const void *k : {(const void *)gemm_kernel<128>, (const void *)gemm_kernel<64>, (const void *)gemm_kernel<32>})
-            check(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)), "smem attribute");
+        for (const void *k : {(const void *)gemm_kernel<128, WF>, (const void *)gemm_kernel<64, WF>, (const void *)gemm_kernel<32, WF>})
+            check(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(Cfg<WF>::smem)), "smem attribute");
         return true;
     }();
     (void)attr;
@@ -569,17 +737,24 @@ void run(const __half *act, int64_t rows, const Lists &L, const Backend::ExpertW
     }();
     const int small = small_avg > 0 && static_cast<int64_t>(L.pairs) <= static_cast<int64_t>(small_avg) * L.slots ? 1 : 0;
     Params p{L.meta, L.exps, L.start, L.pass_u, L.pass_b, table, w1 ? 1 : 0, static_cast<int>(N), static_cast<int>(K),
-             out, silu ? 1 : 0, b1, b2, small};
+             out, silu ? 1 : 0, b1, b2, small, out32 ? 1 : 0};
+    p.ib1 = b1 != 0.0f ? 1.0f / b1 : 0.0f, p.ib2 = b2 != 0.0f ? 1.0f / b2 : 0.0f;
     const int64_t tiles = static_cast<int64_t>(L.maxp) * (N / kTM);
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(tiles, sm_count()));
     if (grid == 0) return;
     // one launch per tile width (each skips the others' passes); the routing stays on the device
-    gemm_kernel<128><<<grid, kThreads, kSmem, s>>>(act_map(act, rows, K, 128), p);
+    gemm_kernel<128, WF><<<grid, kThreads, Cfg<WF>::smem, s>>>(act_map(act, rows, K, 128), p);
     if (small) {
-        gemm_kernel<64><<<grid, kThreads, kSmem, s>>>(act_map(act, rows, K, 64), p);
-        gemm_kernel<32><<<grid, kThreads, kSmem, s>>>(act_map(act, rows, K, 32), p);
+        gemm_kernel<64, WF><<<grid, kThreads, Cfg<WF>::smem, s>>>(act_map(act, rows, K, 64), p);
+        gemm_kernel<32, WF><<<grid, kThreads, Cfg<WF>::smem, s>>>(act_map(act, rows, K, 32), p);
     }
     check(cudaGetLastError(), w1 ? "gate/up" : "down");
+}
+void run_fmt(WFmt fmt, const __half *act, int64_t rows, const Lists &L, const Backend::ExpertW *table, bool w1, int64_t N,
+             int64_t K, void *out, bool silu, float b1, float b2, bool out32, cudaStream_t s) {
+    if (fmt == WFmt::FP4G) run<kFp4>(act, rows, L, table, w1, N, K, out, silu, b1, b2, out32, s);
+    else if (fmt == WFmt::FP8F) run<kFp8>(act, rows, L, table, w1, N, K, out, silu, b1, b2, out32, s);
+    else run<kInt4>(act, rows, L, table, w1, N, K, out, silu, b1, b2, out32, s);
 }
 
 }  // namespace
@@ -609,18 +784,19 @@ void gather(__half *xs, const void *x, XType xt, const Lists &L, int k, int64_t 
     const unsigned g = static_cast<unsigned>(pairs);
     const int w = static_cast<int>(width);
     if (xt == XType::F16) gather_kernel<<<g, 128, 0, s>>>(xs, static_cast<const __half *>(x), L.meta, L.start, L.plist, k, w);
+    else if (xt == XType::F32) gather_kernel<<<g, 128, 0, s>>>(xs, static_cast<const float *>(x), L.meta, L.start, L.plist, k, w);
     else gather_kernel<<<g, 128, 0, s>>>(xs, static_cast<const uint16_t *>(x), L.meta, L.start, L.plist, k, w);
     check(cudaGetLastError(), "gather");
 }
 
 void gate_up(__half *s16, const __half *xs, int64_t rows, const Lists &L, const Backend::ExpertW *table, int64_t width,
-             int64_t inter, bool silu, float b1, float b2, cudaStream_t s) {
-    run(xs, rows, L, table, true, 2 * inter, width, s16, silu, b1, b2, s);
+             int64_t inter, bool silu, float b1, float b2, cudaStream_t s, WFmt fmt) {
+    run_fmt(fmt, xs, rows, L, table, true, 2 * inter, width, s16, silu, b1, b2, false, s);
 }
 
-void down(uint16_t *dn, const __half *s16, int64_t rows, const Lists &L, const Backend::ExpertW *table, int64_t width,
-          int64_t inter, cudaStream_t s) {
-    run(s16, rows, L, table, false, width, inter, dn, true, 0.0f, 0.0f, s);
+void down(void *dn, const __half *s16, int64_t rows, const Lists &L, const Backend::ExpertW *table, int64_t width,
+          int64_t inter, cudaStream_t s, WFmt fmt, bool out32) {
+    run_fmt(fmt, s16, rows, L, table, false, width, inter, dn, true, 0.0f, 0.0f, out32, s);
 }
 
 }  // namespace fullm::int4_gemm

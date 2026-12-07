@@ -11,7 +11,8 @@ FuLLM is a single-GPU LLM inference engine written in Rust and C++/CUDA. It aims
 
 The engine does inference only: you bring a trained or fine-tuned checkpoint. It targets NVIDIA H100
 (sm90), with RTX 50 laptops (sm120) and CPUs (x86 AVX-512 / AVX2, Apple silicon) as the other
-backends. On a Mac, Inkling 2 runs its steps on the Apple GPU (Metal).
+backends. Inkling 2 runs its steps on the Apple GPU (Metal) on a Mac, and on a CUDA GPU with
+`--backend cuda`.
 
 It serves an OpenAI-compatible API with these features:
 
@@ -31,7 +32,7 @@ It serves an OpenAI-compatible API with these features:
 | Qwen3-30B-A3B (MoE) | experts bf16 / fp8b / int8 / int4, GPTQ int4 checkpoints; KV bf16 / fp8 / int4 | for agents: fp8b experts + bf16 KV |
 | Kimi Linear 48B-A3B (KDA + MLA hybrid) | experts bf16 / fp8b / int8 / int4 | in HBM at 8 bits or below; HBM / CPU split at bf16 |
 | Kimi K3 | MXFP4 experts in DRAM | the first layers verified against a reference; full model needs a large host |
-| Inkling 2 Mini (looped MoE) | experts as released (NVFP4 / MXFP8), read in place; dense matrices bf16 / int8; KV half / f32 | Apple GPU (Metal) and CPU; its draft head, prefix cache, tool calls |
+| Inkling 2 Mini (looped MoE) | experts as released (NVFP4 / MXFP8), read in place; dense matrices bf16 / int8; KV half / f32 | Apple GPU (Metal), CUDA and CPU; its draft head, prefix cache, tool calls |
 
 ## Architecture
 
@@ -117,6 +118,12 @@ fullm serve --model /data/qwen3-0.6b --backend cpu --max-seqs 8 --served-name qw
 # the dense matrices as int8 (leave --trunk and --head out to keep them bf16, as released)
 fullm serve --model ~/models/inkling2-mini --backend cpu --step-tokens 1024 --page 16 --cache-tokens 8192 \
   --trunk int8 --head int8 --spec-tokens 7 --spec-eagle-tokens 7 --port 8000
+
+# Inkling 2 Mini on a CUDA GPU (the steps on the GPU, f32 activations and KV cache; an extra row
+# of drafts costs a fifth of a step there, so short drafts pay best). The dense matrices and the
+# lm_head are int8 by default here (--trunk bf16 keeps both bf16, as released)
+fullm serve --model /data/inkling2-mini --backend cuda --step-tokens 1024 --page 16 --cache-tokens 8192 \
+  --spec-tokens 3 --spec-eagle-tokens 3 --port 8000
 ```
 
 Useful flags:
@@ -126,8 +133,8 @@ Useful flags:
 | `--gpu-expert-format bf16\|fp8b\|int8\|fp8\|int4` | the resident experts' format |
 | `--gpu-experts auto\|off\|GB` | how many experts live in GPU memory |
 | `--kv-dtype bf16\|fp8\|fp8-token\|int4` | the KV cache's format; `int4` is for servers limited by cache size (more users or longer contexts than `fp8` can hold): it holds 1.5x `fp8`'s positions and is slower than `fp8` when `fp8` already fits |
-| `--trunk bf16\|fp8\|int8` | the dense matrices' format (Inkling 2: bf16 or int8) |
-| `--head bf16\|fp8\|int8` | the lm_head's format (Inkling 2: bf16 or int8) |
+| `--trunk bf16\|fp8\|int8` | the dense matrices' format, bf16 by default (Inkling 2: bf16 or int8; int8 by default on CUDA) |
+| `--head bf16\|fp8\|int8` | the lm_head's format, bf16 by default (Inkling 2 on CUDA: as `--trunk`) |
 | `--step-tokens` | the token budget of a step |
 | `--decode-share S` `--mixed-step-tokens N` | while a request is writing, another request's prompt is read N tokens at a time and the writers get the share S of the time (off by default: prompts are read at the full step budget) |
 | `--spec-model DIR` | an EAGLE-3 head (n-gram drafts are on by default on GPUs) |

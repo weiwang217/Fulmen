@@ -12,6 +12,9 @@
 #include <thread>
 #include <vector>
 
+#include "backend.h"
+#include "fullm_kernels.h"
+
 namespace fullm {
 
 constexpr int64_t kFp8Block = 128;
@@ -81,6 +84,56 @@ inline void quantize_fp8_blocks(const uint16_t *w, int64_t rows, int64_t cols, u
             for (int64_t rb = t; rb < nrb; rb += T) row_block(rb);
         });
     for (auto &x : th) x.join();
+}
+
+// ---- WFmt::FP8G (backend.h): e4m3 with one e4m3 scale per row per 16 columns and a factor.
+// w: bf16 [rows][cols], cols a multiple of 16; out: fp8g_bytes(rows, cols) bytes. Per 16 values:
+// the scale is e4m3(amax / factor / 6) (1 for zeros), a value e4m3(w / factor / scale): the form an
+// NVFP4 or MXFP8 checkpoint unpacks to, with rounding (the checkpoints' own codes unpack exactly).
+inline void quantize_fp8_groups(const uint16_t *w, int64_t rows, int64_t cols, uint8_t *out, float factor) {
+    const int64_t kp = (cols + 255) / 256 * 256;
+    std::memset(out, 0, static_cast<size_t>(rows * kp / 16 * 17 + 16));
+    const float *t = sk_fp8_e4m3_table();
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t g = 0; g < cols / 16; ++g) {
+            float amax = 0.0f;
+            for (int64_t c = 16 * g; c < 16 * g + 16; ++c) amax = std::max(amax, std::fabs(bf16_bits_f32(w[r * cols + c])));
+            const uint8_t sc = amax > 0.0f ? std::max<uint8_t>(1, f32_to_e4m3(amax / factor / 6.0f)) : f32_to_e4m3(1.0f);
+            for (int64_t c = 16 * g; c < 16 * g + 16; ++c)
+                out[r * kp + c] = f32_to_e4m3(bf16_bits_f32(w[r * cols + c]) / factor / t[sc]);
+            const int64_t q4t = g % 16;  // the group's place in its 256 columns: 4 q + t
+            out[rows * kp + r * (kp / 16) + g / 16 * 16 + (q4t % 4) * 4 + q4t / 4] = sc;
+        }
+    std::memcpy(out + rows * kp / 16 * 17, &factor, 4);
+}
+
+// ---- WFmt::FP4G (backend.h): E2M1 codes with one e4m3 scale per row per 16 columns and a factor.
+// w: bf16 [rows][cols], rows % 16 == 0, cols % 128 == 0; out: fp4g_bytes(rows, cols) bytes. Per 16
+// values the scale is e4m3(amax / factor / 6) (1 for zeros), a code the nearest E2M1 value of
+// w / factor / scale: NVFP4's form (its checkpoints' codes are packed as they are).
+inline void quantize_fp4_groups(const uint16_t *w, int64_t rows, int64_t cols, uint8_t *out, float factor) {
+    static const float e2m1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    std::memset(out, 0, static_cast<size_t>(fp4g_bytes(rows, cols)));
+    const float *t = sk_fp8_e4m3_table();
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t g = 0; g < cols / 16; ++g) {
+            float amax = 0.0f;
+            for (int64_t c = 16 * g; c < 16 * g + 16; ++c) amax = std::max(amax, std::fabs(bf16_bits_f32(w[r * cols + c])));
+            const uint8_t sc = amax > 0.0f ? std::max<uint8_t>(1, f32_to_e4m3(amax / factor / 6.0f)) : f32_to_e4m3(1.0f);
+            for (int64_t c = 16 * g; c < 16 * g + 16; ++c) {
+                const float v = bf16_bits_f32(w[r * cols + c]) / factor / t[sc], a = std::fabs(v);
+                uint32_t code = 0;
+                for (uint32_t i = 1; i < 8; ++i)
+                    if (std::fabs(a - e2m1[i]) < std::fabs(a - e2m1[code])) code = i;
+                if (v < 0.0f) code |= 8u;
+                uint32_t word;
+                std::memcpy(&word, out + fp4g_word(cols, r, c), 4);
+                word |= fp4g_place(code, r & 1, static_cast<int>(c % 4));
+                std::memcpy(out + fp4g_word(cols, r, c), &word, 4);
+            }
+            out[fp4g_scale(rows, cols, r, 16 * g)] = sc;
+        }
+    std::memcpy(out + fp4g_factor(rows, cols), &factor, 4);
 }
 
 }  // namespace fullm

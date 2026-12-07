@@ -382,6 +382,9 @@ pub struct LoadOptions {
     /// with the same prefix (models whose per-sequence state is all paged cache).
     #[serde(default)]
     pub no_prefix_cache: bool,
+    /// Leave a model's own draft head unloaded (speculation off: no step would read its features).
+    #[serde(default)]
+    pub no_draft_head: bool,
     /// Back the prefix cache with this many positions of pinned host memory (more than
     /// `cache_tokens`; 0 = none): pages the device evicts stay there and load back on a hit.
     #[serde(default)]
@@ -434,6 +437,7 @@ impl Default for LoadOptions {
             no_cuda_graphs: false,
             bf16_activations: false,
             no_prefix_cache: false,
+            no_draft_head: false,
             host_cache_tokens: 0,
             host_copy_lag: 0,
             spec_model: None,

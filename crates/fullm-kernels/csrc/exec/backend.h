@@ -31,7 +31,104 @@ namespace fullm {
 // FP8B: e4m3 with one fp32 scale per 128 x 128 block (fp8_block.h), resident experts only
 // INT4G: int4 with one fp32 scale per row per 128 columns, packed for the decode tiles
 // (int4_group.h), resident experts only
-enum class WFmt : int32_t { F32 = 0, BF16 = 1, INT8 = 2, FP8 = 3, FP8B = 4, INT4G = 5 };
+// FP8G: e4m3 with one e4m3 scale per row per 16 columns and a factor per matrix (fp8g_bytes
+// below; what NVFP4 and MXFP8 checkpoints unpack to without a rounding), resident experts on the
+// CUDA tiles only
+// F16: fp16 values (2 bytes, no scales); the CUDA tiles round the activations to fp16 for them
+// in every mode (fp16 MMAs: both operands exact), the cuBLAS path (more rows) takes a bf16 copy
+// FP4G: E2M1 codes with one e4m3 scale per row per 16 columns and a factor per matrix (an NVFP4
+// checkpoint's own codes, at 4 bits: fp4g_bytes below), resident experts on the CUDA tiles only
+// FP8F: FP8G's values and scales in FP4G's order (fp8f_bytes below), for the prefill GEMM (int4_gemm.cu) only
+enum class WFmt : int32_t { F32 = 0, BF16 = 1, INT8 = 2, FP8 = 3, FP8B = 4, INT4G = 5, FP8G = 6, F16 = 7, FP4G = 8, FP8F = 9 };
+#if defined(__CUDACC__)
+#define FULLM_HD __host__ __device__
+#else
+#define FULLM_HD
+#endif
+// fp16 bits <-> float on the host (round to nearest even; out of range saturates to +-65504)
+inline float f16_bits_f32(uint16_t h) {
+    const uint32_t s = uint32_t(h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 1023u;
+    uint32_t u;
+    if (e == 0) {
+        if (m == 0) u = s;
+        else {  // subnormal: m * 2^-24
+            float f = float(m) * (1.0f / 16777216.0f);
+            uint32_t b;
+            __builtin_memcpy(&b, &f, 4);
+            u = s | b;
+        }
+    } else if (e == 31) u = s | 0x7F800000u | (m << 13);
+    else u = s | ((e + 112u) << 23) | (m << 13);
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+inline uint16_t f32_f16_bits(float f) {
+    uint32_t u;
+    __builtin_memcpy(&u, &f, 4);
+    const uint16_t s = uint16_t((u >> 16) & 0x8000u);
+    float a = f < 0 ? -f : f;
+    if (a != a) return uint16_t(s | 0x7E00u);
+    if (a >= 65504.0f) return uint16_t(s | 0x7BFFu);
+    if (a < 6.103515625e-05f) return uint16_t(s | uint16_t(__builtin_nearbyintf(a * 16777216.0f)));  // subnormals
+    uint32_t b;
+    __builtin_memcpy(&b, &a, 4);
+    const uint32_t e = (b >> 23) - 112u, m = b & 0x7FFFFFu, keep = m >> 13, rest = m & 0x1FFFu;
+    uint32_t h = (e << 10) | keep;
+    if (rest > 0x1000u || (rest == 0x1000u && (keep & 1u))) ++h;  // (a carry into the exponent is right)
+    return uint16_t(s | uint16_t(h));
+}
+// An FP8G matrix [rows][cols] (cols a multiple of 16) is one block of memory: [rows][kp] e4m3
+// values (kp: cols rounded up to 256, the padding zero), then [rows][kp / 16] e4m3 scales (a
+// row's 16 scales of a 256-column group in the order the tiles' lanes read them: byte 4 t + q is
+// the scale of the group's columns 16 (4 q + t) .. + 16), then the factor (f32) in 16 bytes.
+// W[n][k] = value[n][k] * scale[n][k / 16] * factor. Weight::scale is not used.
+constexpr int64_t fp8g_kp(int64_t cols) { return (cols + 255) / 256 * 256; }
+constexpr int64_t fp8g_bytes(int64_t rows, int64_t cols) { return rows * fp8g_kp(cols) / 16 * 17 + 16; }
+// An FP4G matrix [rows][cols] (rows % 16 == 0, cols % 128 == 0) is one block of memory: the E2M1
+// codes (rows * cols / 2 bytes), then one e4m3 scale per row per 16 columns (rows * cols / 16
+// bytes), then the factor (f32) in 16 bytes. W[n][k] = e2m1(code) * scale * factor.
+// Codes: int4_group.h's fragment order. 16-row tiles T, each a run of 64-column chunks c, a chunk
+// 32 lanes x 16 bytes (lane = 4 g + t), a lane's 16 bytes four words; word s holds rows A = 16 T +
+// 2 g and B = A + 1 at columns K0 + e, e = 0..3 (K0 = 64 c + 16 t + 4 s). Within the word the
+// eight codes sit where the decode tile's masks move them into fp16's sign, exponent and mantissa
+// bits (fp4g_bits: register j = 2 (e / 2) + (row B), its half e % 2).
+// Scales: per tile (cols bytes), per 128-column group a (128 bytes), per lane 4 bytes: rows A, B
+// of chunk 2 a, then rows A, B of chunk 2 a + 1 (a lane's 16 columns of a chunk share a scale).
+constexpr int64_t fp4g_bytes(int64_t rows, int64_t cols) { return rows * cols / 2 + rows * cols / 16 + 16; }
+constexpr int64_t fp4g_factor(int64_t rows, int64_t cols) { return rows * cols / 2 + rows * cols / 16; }
+// An FP8F matrix [rows][cols] (rows % 16 == 0, cols % 128 == 0): the e4m3 values (rows * cols bytes) in the
+// fragment order of FP4G's codes at 8 bits (16-row tiles T, each a run of 64-column chunks c, a chunk 32
+// lanes x 32 bytes, lane = 4 g + t; its eight words: step s's row A = 16 T + 2 g word, then row B's, each
+// the 4 values at columns K0 .. K0 + 3, K0 = 64 c + 16 t + 4 s), then the e4m3 scales in FP4G's layout
+// (rows * cols / 16 bytes), then the factor (f32) in 16 bytes. W[n][k] = value * scale * factor.
+constexpr int64_t fp8f_bytes(int64_t rows, int64_t cols) { return rows * cols + rows * cols / 16 + 16; }
+constexpr int64_t fp8f_factor(int64_t rows, int64_t cols) { return rows * cols + rows * cols / 16; }
+// the bit positions of code (row B or A, column K0 + e) in its word: the magnitude's three bits
+// from mag up, the sign at sgn
+inline FULLM_HD void fp4g_bits(bool row_b, int e, int &mag, int &sgn) {
+    const int j = (row_b ? 1 : 0) + (e >= 2 ? 2 : 0), h = 16 * (e & 1);
+    mag = (j == 0 ? 9 : j == 1 ? 6 : j == 2 ? 0 : 3) + h;
+    sgn = (j == 0 ? 15 : j == 1 ? 12 : j == 2 ? 13 : 14) + h;
+}
+inline FULLM_HD uint32_t fp4g_place(uint32_t code, bool row_b, int e) {
+    int mag, sgn;
+    fp4g_bits(row_b, e, mag, sgn);
+    return ((code & 7u) << mag) | ((code >> 3) << sgn);
+}
+inline FULLM_HD uint32_t fp4g_code(uint32_t word, bool row_b, int e) {
+    int mag, sgn;
+    fp4g_bits(row_b, e, mag, sgn);
+    return ((word >> mag) & 7u) | (((word >> sgn) & 1u) << 3);
+}
+// byte offsets of (r, c)'s word and of its scale
+inline FULLM_HD int64_t fp4g_word(int64_t cols, int64_t r, int64_t c) {
+    return (((r / 16) * (cols / 64) + c / 64) * 32 + (r % 16) / 2 * 4 + (c % 64) / 16) * 16 + (c % 16) / 4 * 4;
+}
+inline FULLM_HD int64_t fp4g_scale(int64_t rows, int64_t cols, int64_t r, int64_t c) {
+    return rows * cols / 2 + (r / 16) * cols + (c / 128) * 128 + ((r % 16) / 2 * 4 + (c % 64) / 16) * 4 + (c % 128) / 64 * 2 +
+           (r & 1);
+}
 // FP8: the dense GQA KV cache only (kv_fp8.h's layout, a power-of-two scale per token and kv
 // head; CUDA backend with bf16 activations). FP8E4M3: the same cache as plain e4m3 pages,
 // [page][Hkv][D] at one scale (1) for every token: FlashAttention-3's fp8 layout, which it reads
@@ -143,6 +240,9 @@ public:
     virtual void copy(void *dst, const void *src, size_t n) = 0;
     virtual void zero(void *p, size_t n) = 0;
     virtual void sync() = 0;
+    // The backend's work queue, for code that launches kernels of its own between the backend's
+    // (CUDA: the cudaStream_t; null where there is none)
+    virtual void *native_stream() { return nullptr; }
     // An event marks a point in the op stream; wait_event blocks the HOST until every op
     // queued before it has finished. On the CPU backend both are no-ops.
     virtual void *record_event() = 0;
@@ -195,6 +295,10 @@ public:
     // Exact (default): small-M GEMVs keep x in fp32 (on CUDA: TF32 hi + lo). Otherwise x is
     // rounded to bf16 for them, as cuBLAS and vLLM do; still deterministic and batch-invariant.
     virtual void set_exact_activations(bool) {}
+    // int8 dense weights with x rounded to fp16 in the small-M GEMVs, in every mode (int8 codes
+    // are exact in fp16: fp16 MMAs, half the work of the exact path's TF32 pair); returns whether
+    // the backend has it
+    virtual bool set_half_int8(bool) { return false; }
     // With bf16 activations, steps of at least this many rows may take the backend's BLAS for the
     // dense GEMMs: the executor's choice for its model (a backend may ignore it).
     virtual void set_blas_min_rows(int64_t) {}
@@ -582,6 +686,10 @@ public:
     // A backend may leave moe_experts' routed rows in its own order until the moe_reduce that
     // consumes contrib; this materialises them in contrib (pair order) for any other reader.
     virtual void moe_materialize(float * /*contrib*/) {}
+    // The next moe_experts of x (n rows of width) takes xh, x's rows as fp16 (rounded as the backend
+    // rounds them itself), and reads no fp32 row of x: the caller may hold x only so. False: the backend
+    // has no use for it (x must hold fp32 rows).
+    virtual bool moe_x16(const float * /*x*/, const void * /*xh*/, int64_t /*n*/, int64_t /*width*/) { return false; }
     // acc[t] = sum_{j<k} contrib[t*k + j], in j order (deterministic whatever computed the rows),
     // then + addend[t] when addend is given (the shared expert).
     virtual void moe_reduce(float *acc, const float *contrib, int64_t N, int64_t k, int64_t width,
