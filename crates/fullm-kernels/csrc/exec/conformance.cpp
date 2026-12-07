@@ -2760,9 +2760,7 @@ struct EnvOverride {
 // shared memory.
 int conformance(const char *subject_name, const char *reference_name, int32_t device, std::string &text) {
     Report r;
-    // the int4 GEMM's small tiles in every call averaging up to 64 tokens an expert (24 when
-    // serving), so the moe cases reach its 32-, 64- and 128-token kernels
-    const EnvOverride i4small("FULLM_INT4_GEMM_SMALL", "64");
+    // (the int4 GEMM picks each tile's width from its pass's tokens: the moe cases reach every width)
     const std::string sub_name = subject_name ? subject_name : "cuda", ref_name = reference_name ? reference_name : "cpu";
     for (const fullm::BackendEntry &e : fullm::backend_registry())
         if (sub_name == e.name && !e.available(device)) {

@@ -14,9 +14,11 @@
 // Key nibbles: position r's 64 bytes are four 16-byte runs, run tq the channels kk*16 + 8 half +
 // 2 tq + e (kk = 0..7, half, e = 0, 1) of an MMA lane's B fragments; word w of a run holds k-steps
 // 2w and 2w + 1 at bit offsets (8 sub + 4 half + 16 e), sub = kk - 2w. The a and c pairs follow the
-// same order: run tq, pair 2 kk + half, element e. Value nibbles: [16 rows 2g + j][16 words nt],
-// word nt the dim 8 nt + g at positions 4j + {0, 1, 8, 9, 2, 3, 10, 11} (bits 0, 16, 4, 20, 8, 24,
-// 12, 28): the PV B fragments of lanes tq = 2j (bits 0-7, 16-23) and 2j + 1 (bits 8-15, 24-31).
+// same order: run tq, pair 2 kk + half, element e. Value nibbles in the A-fragment order of V^T (dims
+// as rows, positions as k; cuda/kv4_attn.cu): [warp w 4][lane 32][M tile mt 2] words, lane = 4g + tq;
+// word (w, lane, mt) holds the four f16x2 registers of the fragment of dims 64 mt + 16 w + g (+ 8) at
+// positions 2tq, 2tq + 1 (+ 8): register 2 kh + hd (hd: dim + 8, kh: position + 8) at bits 4 reg +
+// 16 e (e: the odd position). A lane's 16 nibbles of a page are 8 contiguous bytes (conflict-free).
 //
 // After the pages, each pool has a ring (kv4_ring_bytes): the K pool first an int32 per slot (up to
 // kKv4MaxSlots), the page of that slot's last position written in the latest step ("side_last"),
@@ -76,9 +78,10 @@ KV4_HD inline int kv4_kparam(int c) {
 }
 // byte offset of the word holding value nibble (r, d) in a V block, and its bit
 KV4_HD inline int kv4_vword(int r, int d, int &bit) {
-    const int g = d % 8, nt = d / 8, j = (r % 8) / 4, rr = r % 4, hi = r / 8;
-    bit = 8 * (rr / 2) + 4 * hi + 16 * (rr % 2);
-    return (2 * g + j) * 64 + nt * 4;
+    const int mt = d / 64, w = (d % 64) / 16, hd = (d % 16) / 8, g = d % 8;
+    const int tq = (r % 8) / 2, e = r % 2, kh = r / 8;
+    bit = 4 * (2 * kh + hd) + 16 * e;
+    return ((w * 32 + g * 4 + tq) * 2 + mt) * 4;
 }
 // f16 index of (r, c) in a K ring entry, of (r, d) in a V ring entry
 KV4_HD inline int kv4_kside(int r, int c) {

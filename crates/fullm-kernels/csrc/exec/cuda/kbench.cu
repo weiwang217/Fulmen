@@ -172,12 +172,24 @@ std::string attn(Backend &be, const Params &p) {
             std::memcpy(pg.data() + 2 * i, &h, 2);
         }
     }
+    // e4m3 decode rows: every page its own random contents, magnitudes below 3.75 (exponents up to 8) as
+    // normed keys and values are; the pool's size set (the e4m3 kernels' tensor maps / page bounds)
     auto pool = [&] {
         char *d = static_cast<char *>(m.alloc(pb * static_cast<size_t>(n_pages)));
+        if (e4 && qn <= 0) {
+            std::vector<uint8_t> all(pb * static_cast<size_t>(n_pages));
+            for (uint8_t &x : all) {
+                const uint64_t r = rng.next();
+                x = static_cast<uint8_t>(((r >> 8) & 0x80u) | ((r % 9) << 3) | ((r >> 16) & 7u));
+            }
+            be.upload(d, all.data(), all.size());
+            return d;
+        }
         for (int64_t i = 0; i < n_pages; ++i) be.upload(d + i * static_cast<int64_t>(pb), pg.data(), pb);
         return d;
     };
     void *kc = pool(), *vc = pool();
+    if (e4) be.set_kv_pages(n_pages);
     std::vector<float> q(static_cast<size_t>(N * Hq * D));
     for (float &x : q) x = 0.3f * rng.uni();
     const float *qd = m.up(q);
@@ -266,11 +278,21 @@ std::string attn_kv4(Backend &be, const Params &p) {
     float *o4 = static_cast<float *>(m.alloc(sizeof(float) * NR * Hq * D));
     const int32_t *sd = m.up(slot), *pd = m.up(pos);
     const float scale = 1.0f / std::sqrt(float(D));
-    const double ms = time_ms(be, iters, [&] {
-        be.gqa_attention(o4, qd, kp, vp, DType::KV4, sd, pd, ptd, mp, page, NR, Hq, Hk, D, ctx - 1, scale);
-    });
+    // as the executor sends a step: decoding rows (qn = 1), or each sequence's qn rows as a segment
+    std::vector<int32_t> hsegs;
+    if (qn > 1)
+        for (int64_t s2 = 0; s2 < n; ++s2)
+            hsegs.insert(hsegs.end(), {int32_t(s2 * qn), int32_t(qn), int32_t(ctx - qn), int32_t(s2)});
+    auto run = [&] {
+        if (be.gqa_prefill(o4, qd, kp, vp, DType::KV4, nullptr, 0, qn > 1 ? hsegs.data() : nullptr, qn > 1 ? n : 0,
+                           qn > 1 ? 0 : NR, false, sd, pd, ptd, mp, page, Hq, Hk, D, ctx - 1, scale) != 2)
+            throw std::runtime_error("attn: the int4 cache's step declined");
+    };
+    const double ms = time_ms(be, iters, run);
     std::string check = "";
-    if (n * ctx <= 65536 && qn == 1) {  // the values the cache holds as a bf16 cache, through the bf16 kernel
+    // the values the cache holds as a bf16 cache, through the bf16 kernel (the rows' page is the
+    // ring's when they are all in the last page: ctx a multiple of 16)
+    if (n * ctx <= 65536 && (qn == 1 || (ctx % page == 0 && qn <= page))) {
         std::vector<uint8_t> kh(pool_bytes), vh(pool_bytes);
         be.download(kh.data(), kp, pool_bytes), be.download(vh.data(), vp, pool_bytes);
         be.sync();
@@ -303,8 +325,9 @@ std::string attn_kv4(Backend &be, const Params &p) {
                     }
         }
         const uint16_t *kb16 = m.up(k16), *vb16 = m.up(v16);
-        float *o16 = static_cast<float *>(m.alloc(sizeof(float) * n * Hq * D));
-        be.gqa_attention(o16, qd, kb16, vb16, DType::BF16, sd, pd, ptd, mp, page, n, Hq, Hk, D, ctx - 1, scale);
+        float *o16 = static_cast<float *>(m.alloc(sizeof(float) * NR * Hq * D));
+        run();  // (the timed loop's last call left o4; again, so a failing launch shows here)
+        be.gqa_attention(o16, qd, kb16, vb16, DType::BF16, sd, pd, ptd, mp, page, NR, Hq, Hk, D, ctx - 1, scale);
         be.sync();
         std::vector<float> a(q.size()), b(q.size());
         be.download(a.data(), o4, sizeof(float) * a.size());

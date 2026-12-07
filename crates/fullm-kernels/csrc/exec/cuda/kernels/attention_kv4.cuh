@@ -5,7 +5,8 @@
 //   kv4_page_kernel   quantises the pages a step fills (from its rows and the ring)
 //   kv4_ring_kernel   the rows of runs spanning 3+ pages (prompt chunks) into the ring, after the
 //                     pages are quantised (they read the ring entries those rows would overwrite)
-//   gqa_attn_kv4_kernel  decode attention: a row per block, its own page from the ring
+//   gqa_attn_kv4_kernel  decode attention: a row per block, its own page from the ring (on Hopper the
+//                     rows of runs of up to 2 go to kv4_attn.cu's wgmma kernel instead)
 //   kv4_stage_kernel  pages dequantised to bf16 staging pages (prompt chunks: FlashAttention-3)
 // The decode kernel is strata's tensor-core decode kernel's frame (gqa_attn_tc_kernel) with
 // futransformer's int4 decode lessons: the unpack in the consumer (Marlin's lop3 under f16 1024,
@@ -19,9 +20,8 @@
 namespace fullm {
 namespace {
 
-constexpr int kKv4VPitch = 80;  // V's 64-byte rows in shared memory: the lanes' 16-byte reads conflict-free
-// a decode stage: the K block, the V block's nibble rows (padded), its c pairs
-constexpr int kKv4SV = kKv4Block, kKv4SC = kKv4Block + 16 * kKv4VPitch, kKv4Stage = kKv4SC + 256;
+// a decode stage: the K block, the V block's nibbles and c pairs (its first 1280 bytes)
+constexpr int kKv4SV = kKv4Block, kKv4SC = kKv4SV + 1024, kKv4Stage = kKv4SC + 256;
 constexpr int kKv4Warps = 4, kKv4Stages = 3;
 constexpr size_t kv4_smem() {
     const size_t ring = size_t(kKv4Warps) * kKv4Stages * kKv4Stage;
@@ -189,13 +189,17 @@ __global__ void __launch_bounds__(128)
         *reinterpret_cast<uint32_t *>(kb + r * 64 + tq * 16 + w * 4) = word;
     }
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {  // value words: (row 2g + jj, word nt)
-        const int i = lane + 32 * j, row = i / 16, nt = i % 16, g = row / 2, jj = row % 2, d = nt * 8 + g;
-        constexpr int off[8] = {0, 1, 8, 9, 2, 3, 10, 11}, bit[8] = {0, 16, 4, 20, 8, 24, 12, 28};
+    for (int j = 0; j < 8; ++j) {  // value words (kv_int4.h): (fragment warp w, lane 4g + tq, M tile mt)
+        const int i = lane + 32 * j, mt = i & 1, ln = (i >> 1) & 31, w = i >> 6, g = ln >> 2, tq = ln & 3;
         uint32_t word = 0;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) word |= uint32_t(nv[warp][4 * jj + off[k]][d]) << bit[k];
-        *reinterpret_cast<uint32_t *>(vb + row * 64 + nt * 4) = word;
+        for (int reg = 0; reg < 4; ++reg)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int d = 64 * mt + 16 * w + 8 * (reg & 1) + g, r = 8 * (reg >> 1) + 2 * tq + e;
+                word |= uint32_t(nv[warp][r][d]) << (4 * reg + 16 * e);
+            }
+        *reinterpret_cast<uint32_t *>(vb + i * 4) = word;
     }
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
@@ -361,11 +365,10 @@ __global__ void __launch_bounds__(kKv4Warps * 32, 3)
             if (c < kKv4Block / 16) cp_async16(ks + 16 * c, kg + 16 * c);
         }
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int c = lane + 32 * j;  // 64 chunks: row c / 4, column c % 4
-            cp_async16(ks + kKv4SV + (c >> 2) * kKv4VPitch + 16 * (c & 3), vg + 16 * c);
+        for (int j = 0; j < 3; ++j) {
+            const int c = lane + 32 * j;  // the V block's nibbles and c pairs: 80 chunks
+            if (c < (kKv4Stage - kKv4SV) / 16) cp_async16(ks + kKv4SV + 16 * c, vg + 16 * c);
         }
-        if (lane < 16) cp_async16(ks + kKv4SC + 16 * lane, vg + kKv4KC + 16 * lane);
     };
     float o[D / 8][4];
 #pragma unroll
@@ -490,22 +493,21 @@ __global__ void __launch_bounds__(kKv4Warps * 32, 3)
 #pragma unroll
             for (int j = 0; j < D / 8; ++j) o[j][0] *= oc0, o[j][1] *= oc0, o[j][2] *= oc1, o[j][3] *= oc1;
         }
-        // O += P v: n-tile nt = dims 8 nt + g; pool: the lane's row 2g + (tq >> 1), odd tq at bits 8+;
-        // ring: the lane's 32 registers (kv_int4.h)
+        // O += P v: n-tile nt = dims 8 nt + g; pool: the lane's word (w, mt) of kv_int4.h's V order holds
+        // n-tiles 8 mt + 2w (registers 0, 2) and 8 mt + 2w + 1 (1, 3); ring: the lane's 32 registers
         if (!rt) {
-            const uint8_t *vrow = ks + kKv4SV + (2 * g + (tq >> 1)) * kKv4VPitch;
-            uint32_t vw[16];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint4 a = *reinterpret_cast<const uint4 *>(vrow + 16 * j);
-                vw[4 * j] = a.x, vw[4 * j + 1] = a.y, vw[4 * j + 2] = a.z, vw[4 * j + 3] = a.w;
-            }
-            const int sh = (tq & 1) * 8;
+            for (int w = 0; w < 4; ++w) {
+                const uint2 a = *reinterpret_cast<const uint2 *>(ks + kKv4SV + (w * 32 + lane) * 8);
+                const uint32_t vw[2] = {a.x, a.y};
 #pragma unroll
-            for (int nt = 0; nt < D / 8; ++nt) {
-                uint32_t b0, b1;
-                nib2(vw[nt] >> sh, 0x64086408u, 0xD480D480u, b0, b1);  // n - 8: -1032; (1024 + 16n)/16 - 72
-                mma_f16(o[nt], pa[0], pa[1], pa[2], pa[3], b0, b1);
+                for (int mt = 0; mt < 2; ++mt) {
+                    uint32_t r0, r1, r2, r3;
+                    nib2(vw[mt], 0x64086408u, 0xD480D480u, r0, r1);  // n - 8: -1032; (1024 + 16n)/16 - 72
+                    nib2(vw[mt] >> 8, 0x64086408u, 0xD480D480u, r2, r3);
+                    mma_f16(o[8 * mt + 2 * w], pa[0], pa[1], pa[2], pa[3], r0, r2);
+                    mma_f16(o[8 * mt + 2 * w + 1], pa[0], pa[1], pa[2], pa[3], r1, r3);
+                }
             }
         } else {
             const uint8_t *vrr = rv + (g * 4 + tq) * 128;

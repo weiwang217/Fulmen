@@ -24,6 +24,8 @@
 #include "../kv_fp8.h"
 #include "cutlass_ops.h"
 #include "int4_gemm.h"
+#include "kv4_attn.h"
+#include "kv8_attn.h"
 #include "fa3_attention.h"
 
 #include <cooperative_groups.h>
@@ -1356,6 +1358,18 @@ public:
             if (!kt_.fa3_fp8_at(D))
                 cuda_fail("gqa_prefill", "the fp8 cache needs FlashAttention-3 (the cutlass feature) and head_dim 128");
             if (n_segs <= 0 && n_dec <= 0) return 2;
+            const int64_t N = n_segs > 0 ? int64_t{h_segs[4 * (n_segs - 1)]} + h_segs[4 * (n_segs - 1) + 1] : n_dec;
+            // The decoding rows through the swapped wgmma kernel when it takes them (kv8_attn.cu: the keys and
+            // values widened to fp16 in registers, Q and P fp16, two GEMMs a tile where HiLo runs four), bf16
+            // into FlashAttention-3's output buffer; its launches below then cover the step's other rows and
+            // register the buffer for all N (step_rows)
+            const bool wg = n_dec > 0 && kv8_rows(q, kc, vc, n_dec, N, tok_slot, tok_pos, page_table, max_pages, page, Hq, Hkv, D,
+                                                  max_pos, scale);
+            const int64_t nd = wg ? 0 : n_dec, srows = wg ? N : 0;
+            if (wg && n_segs <= 0) {
+                twin_set(o, N, Hq * D, static_cast<const uint16_t *>(fmha_o_.p), true);  // the o GEMM reads these rows
+                return 2;
+            }
             // Long prompt chunks over bf16 staging pages and the 16-bit kernel (the e4m3 values exact,
             // Q and P in bf16: the HiLo kernel's accuracy without its two extra GEMMs, which a chunk
             // pays in full: 570 against 760 us for 4 x 512 queries over 10k positions), from the first
@@ -1369,9 +1383,8 @@ public:
                     break;
                 }
             if (fl < n_segs) {
-                const int64_t N = int64_t{h_segs[4 * (n_segs - 1)]} + h_segs[4 * (n_segs - 1) + 1];
-                if ((n_dec > 0 || fl > 0) && !fa3_prefill(o, q, kc, vc, true, h_segs, fl, n_dec, tok_slot, tok_pos, page_table,
-                                                          max_pages, page, Hq, Hkv, D, max_pos, scale, 0, N, false))
+                if ((nd > 0 || fl > 0) && !fa3_prefill(o, q, kc, vc, true, h_segs, fl, nd, tok_slot, tok_pos, page_table,
+                                                       max_pages, page, Hq, Hkv, D, max_pos, scale, 0, N, false))
                     cuda_fail("gqa_prefill", "FlashAttention-3 declined an fp8 step's rows");
                 const int64_t ns = kv8_stage(h_segs + 4 * fl, n_segs - fl, max_pages, page);
                 const size_t pb = sizeof(__nv_bfloat16) * page * Hkv * D;
@@ -1389,8 +1402,8 @@ public:
                 if (!done) cuda_fail("gqa_prefill", "FlashAttention-3 declined an fp8 step's staged chunks");
                 return 2;
             }
-            if (!fa3_prefill(o, q, kc, vc, true, h_segs, n_segs, n_dec, tok_slot, tok_pos, page_table, max_pages, page, Hq,
-                             Hkv, D, max_pos, scale))
+            if (!fa3_prefill(o, q, kc, vc, true, h_segs, n_segs, nd, tok_slot, tok_pos, page_table, max_pages, page, Hq,
+                             Hkv, D, max_pos, scale, 0, srows, true))
                 cuda_fail("gqa_prefill", "FlashAttention-3 declined an fp8 step");
             return 2;
         }
@@ -1514,15 +1527,57 @@ public:
         }
         return true;
     }
+    // ---------------------------------------------------------------- the plain e4m3 cache's decoding rows
+    // Decode attention of the decoding rows [0, rows) (one each) over the e4m3 pools through kv8_attn.cu, bf16
+    // into fmha_o_, sized for the step's n_out rows (FlashAttention-3's launches of the step's other rows
+    // write the same buffer). Splits as kv4_decode's. false: not taken (FlashAttention-3 then takes the rows).
+    bool kv8_rows(const float *q, const void *kc, const void *vc, int64_t rows, int64_t n_out, const int32_t *tok_slot,
+                  const int32_t *tok_pos, const int32_t *page_table, int64_t max_pages, int64_t page, int64_t Hq, int64_t Hkv,
+                  int64_t D, int64_t max_pos, float scale) {
+        if (!kt_.kv8_wg || page != 16 || D != 128 || Hq % Hkv) return false;
+        const int cols = kv8wg::cols_for(static_cast<int>(Hq / Hkv), 1);
+        if (cols <= 0) return false;
+        const int64_t QW = Hq * D;
+        const uint16_t *q16 = twin_get_rows(q, rows, QW);  // RoPE's bf16 rows when it left only those
+        const int64_t P = rows * Hkv, slots = int64_t{sm_count_} * kv8wg::blocks_per_sm(cols), sk = kv8wg::stage_keys(cols);
+        const int64_t stages = (max_pos + sk) / sk;
+        int zs = 1;
+        double best = 1e30;
+        for (int z = 1; z <= kAttnMaxSplits && z <= stages; ++z) {
+            const double c = double(ceil_div(P * z, slots)) * (double(ceil_div(stages, int64_t{z})) + 0.5);
+            if (c < best) best = c, zs = z;
+        }
+        const int64_t per_split = rows * Hq * (D + 2) * static_cast<int64_t>(sizeof(float));
+        zs = static_cast<int>(std::clamp<int64_t>((int64_t{256} << 20) / per_split, 1, int64_t{zs}));
+        if (rows * Hkv > kAttnCounters) zs = 1;
+        float *part = zs > 1 ? static_cast<float *>(ensure(part_, sizeof(float) * rows * Hq * zs * (D + 2))) : nullptr;
+        auto *o16 = static_cast<uint16_t *>(ensure(fmha_o_, sizeof(uint16_t) * n_out * QW));
+        bind();
+        const kv8wg::Params kp{o16, part, zs > 1 ? attn_count_ : nullptr, q, q16, tok_slot, tok_pos, page_table, max_pages, 0,
+                               static_cast<int>(rows), static_cast<int>(Hq), static_cast<int>(Hkv), scale * 1.4426950408889634f,
+                               zs, cols, g_pdl};
+        // the pool's pages bound the tensor maps (the selftest and kbench set none: any page a row names)
+        const int64_t pool = kv_pages_ > 0 ? kv_pages_ : int64_t{1} << 24;
+        if (!kv8wg::run(kp, kc, vc, pool, s_)) return false;
+        SK_LAUNCH("gqa_prefill/kv8 wg");
+        return true;
+    }
     // ---------------------------------------------------------------- the int4 cache (kv_int4.h)
+    // the wgmma kernel's N for runs of up to `run` rows (FULLM_KV4_WG_COLS: a fixed N, for measurements)
+    int kv4_cols(int G, int run) const {
+        static const int fixed = static_cast<int>(tc_env("FULLM_KV4_WG_COLS", 0));
+        return fixed > 0 && fixed >= G ? fixed : kv4wg::cols_for(G, run);
+    }
     void kv4_check(int64_t page, int64_t D, const char *op) {
         if (page != kKv4Page || D != kKv4D) cuda_fail(op, "int4 cache: head_dim 128, pages of 16 positions");
         if (kv_pages_ <= 0) cuda_fail(op, "int4 cache: the pool's page count is not set (set_kv_pages)");
     }
     // decode attention of rows [row0, row0 + rows) over the int4 cache (their own pages from the ring)
+    // max_run: the longest run of consecutive rows of one sequence among them (draft checks; 1 for
+    // decoding rows), groups: how many blocks of rows the wgmma kernel makes of them (-1: rows)
     void kv4_decode(float *o, const float *q, const void *kc, const void *vc, int64_t row0, int64_t rows,
                     const int32_t *tok_slot, const int32_t *tok_pos, const int32_t *page_table, int64_t max_pages, int64_t page,
-                    int64_t Hq, int64_t Hkv, int64_t D, int64_t max_pos, float scale) {
+                    int64_t Hq, int64_t Hkv, int64_t D, int64_t max_pos, float scale, int max_run = 16, int64_t groups = -1) {
         if (rows <= 0) return;
         kv4_check(page, D, "gqa_attention");
         const int64_t G = Hq / Hkv;
@@ -1530,6 +1585,36 @@ public:
         materialize(o);  // rows of o another launch wrote (lazily) stay
         twin_clear(o);
         materialize(q);
+        // Hopper: the wgmma kernel (kv4_attn.cu), its blocks a group of rows of one sequence each (N = its
+        // query heads x rows); splits so that the groups x kv heads x splits fill the SMs' waves, at least a
+        // 256-position stage each. Runs of more rows (draft checks of 3+) stay on the kernel below: the
+        // wgmma kernel's softmax works per column across its warps, and at N = 72 it is no faster (kbench:
+        // 9 rows 275 against 263-292 us; 1-2 rows -15..-43%)
+        static const int wg_run = static_cast<int>(tc_env("FULLM_KV4_WG_RUN", 2));
+        if (kt_.kv4_wg && max_run <= wg_run) {
+            const int cols = kv4_cols(static_cast<int>(G), max_run);
+            const int64_t P = (groups > 0 ? groups : rows) * Hkv, slots = int64_t{sm_count_} * kv4wg::blocks_per_sm(cols);
+            const int64_t stages = (max_pos + 256) / 256, end = row0 + rows;
+            int zs = 1;
+            double best = 1e30;
+            for (int z = 1; z <= kAttnMaxSplits && z <= stages; ++z) {
+                const double c = double(ceil_div(P * z, slots)) * (double(ceil_div(stages, int64_t{z})) + 0.5);
+                if (c < best) best = c, zs = z;
+            }
+            const int64_t per_split = end * Hq * (D + 2) * static_cast<int64_t>(sizeof(float));
+            zs = static_cast<int>(std::clamp<int64_t>((int64_t{256} << 20) / per_split, 1, int64_t{zs}));
+            if (end * Hkv > kAttnCounters) zs = 1;
+            float *part = zs > 1 ? static_cast<float *>(ensure(part_, sizeof(float) * end * Hq * zs * (D + 2))) : nullptr;
+            bind();
+            const kv4wg::Params kp{o, part, zs > 1 ? attn_count_ : nullptr, q, static_cast<const uint8_t *>(kc),
+                                   static_cast<const uint8_t *>(vc), kv4_ring_offset(kv_pages_, Hkv), tok_slot, tok_pos,
+                                   page_table, max_pages, static_cast<int>(row0), static_cast<int>(rows), static_cast<int>(Hq),
+                                   static_cast<int>(Hkv), scale * 1.4426950408889634f, zs, cols, g_pdl};
+            if (cols > 0 && kv4wg::run(kp, s_)) {
+                SK_LAUNCH("gqa_attention/kv4 wg");
+                return;
+            }
+        }
         // splits per (row, kv head), one block each: the least waves of the kernel's 3 blocks per SM
         // times a split's length plus its merge (~64 positions' worth)
         const int64_t P = rows * Hkv, slots = 3 * int64_t{sm_count_}, ctx = max_pos + 1, end = row0 + rows;
@@ -1566,8 +1651,37 @@ public:
         int64_t fl = -1, ll = -1;
         for (int64_t i = 0; i < n_segs; ++i)
             if (h_segs[4 * i + 1] > kKv4Page) ll = i, fl = fl < 0 ? i : fl;
+        // the decode kernel's rows [a, b): the decoding rows (one each) apart from the short segments
+        // (draft checks: runs of up to 16 rows), each launch with its longest run and its row groups
+        const int64_t G = Hq / Hkv;
+        auto decode = [&](int64_t a, int64_t b) {
+            const int64_t d1 = std::min(b, n_dec);
+            if (d1 > a)
+                kv4_decode(o, q, kc, vc, a, d1 - a, tok_slot, tok_pos, page_table, max_pages, page, Hq, Hkv, D, max_pos, scale, 1,
+                           d1 - a);
+            const int64_t s0 = std::max(a, n_dec);
+            if (b <= s0) return;
+            int run = 1;
+            for (int64_t i = 0; i < n_segs; ++i)
+                if (h_segs[4 * i] + h_segs[4 * i + 1] > s0 && h_segs[4 * i] < b) run = std::max<int>(run, h_segs[4 * i + 1]);
+            run = std::min(run, 16);
+            const int R = std::max(1, kv4_cols(static_cast<int>(G), run) / static_cast<int>(G));
+            int64_t groups = 0;
+            for (int64_t i = 0; i < n_segs; ++i) {
+                const int64_t st = h_segs[4 * i], len = h_segs[4 * i + 1], p0 = h_segs[4 * i + 2];
+                if (st + len <= s0 || st >= b) continue;
+                // its rows by page, then by groups of R (as the kernel's blocks)
+                for (int64_t r = 0; r < len;) {
+                    const int64_t in_page = std::min(len - r, kKv4Page - (p0 + r) % kKv4Page);
+                    groups += ceil_div(in_page, int64_t{R});
+                    r += in_page;
+                }
+            }
+            kv4_decode(o, q, kc, vc, s0, b - s0, tok_slot, tok_pos, page_table, max_pages, page, Hq, Hkv, D, max_pos, scale, run,
+                       groups > 0 ? groups : b - s0);
+        };
         if (fl < 0) {
-            kv4_decode(o, q, kc, vc, 0, N, tok_slot, tok_pos, page_table, max_pages, page, Hq, Hkv, D, max_pos, scale);
+            decode(0, N);
             return 2;
         }
         const int64_t r0 = h_segs[4 * fl], r1 = int64_t{h_segs[4 * ll]} + h_segs[4 * ll + 1], ns_seg = ll - fl + 1;
@@ -1593,8 +1707,8 @@ public:
                                       (const int32_t *)kv8_pt_.p, max_pages, page, Hq, Hkv, D, max_pos, scale);
         kv_pages_ = pool_pages;
         if (!done) cuda_fail("gqa_prefill", "int4 cache: no bf16 prefill attention for the prompt chunks");
-        kv4_decode(o, q, kc, vc, 0, r0, tok_slot, tok_pos, page_table, max_pages, page, Hq, Hkv, D, max_pos, scale);
-        kv4_decode(o, q, kc, vc, r1, N - r1, tok_slot, tok_pos, page_table, max_pages, page, Hq, Hkv, D, max_pos, scale);
+        decode(0, r0);
+        decode(r1, N);
         return 2;
     }
     bool router_softmax_fused(int32_t *idx, float *w, const Weight &W, const float *x, int64_t N, int64_t k,
@@ -2406,11 +2520,14 @@ public:
             const size_t tsm = fmt == WFmt::FP4G ? kTcSmemF4 : f8a ? kTcSmemF8 : kTcSmem;  // the tiles' shared memory
             const int64_t ipe1 = ceil_div(2 * inter, 64 * nt), ipe2 = ceil_div(width, 64 * nt);  // items an expert
             // the fused kernel's down items: dn row blocks each, about a gate/up item's bytes (K =
-            // inter against width), while the blocks still get two items each (else one: a 1-row
-            // step's 8 passes, 5.24 -> 5.44 ms with 2); FULLM_MOE_DN overrides
+            // inter against width), at most 2, while the blocks still get three items each (else one:
+            // a 1-row step's 8 passes, 5.24 -> 5.44 ms with 2); FULLM_MOE_DN overrides. Qwen3-30B (width
+            // 2048, inter 768: 3 by the bytes) decode steps of 1 / 4 / 16 / 32 rows, ms: dn 3 with the
+            // two-item rule 3.330 / 4.264 / 6.067 / 7.545, 1 3.331 / 4.153 / 5.964 / 7.447, 2 3.392 /
+            // 4.168 / 5.931 / 7.405 (2026-12-06): long down items leave the last blocks behind
             static const int dn_env = static_cast<int>(tc_env("FULLM_MOE_DN", 0));
-            int dn = static_cast<int>(std::clamp<int64_t>((width + inter / 2) / inter, 1, ipe2));
-            if (lists.maxt() * (ipe1 + ceil_div(ipe2, dn)) < 2 * int64_t{fblocks}) dn = 1;
+            int dn = static_cast<int>(std::clamp<int64_t>((width + inter / 2) / inter, 1, std::min<int64_t>(2, ipe2)));
+            if (lists.maxt() * (ipe1 + ceil_div(ipe2, dn)) < 3 * int64_t{fblocks}) dn = 1;
             if (dn_env > 0) dn = static_cast<int>(std::min<int64_t>(dn_env, ipe2));
             const int64_t ipd = ceil_div(ipe2, dn);  // the fused kernel's down items a tile pass
             const dim3 g1(static_cast<unsigned>(std::min<int64_t>(moe_blocks_, ipe1 * slots))),

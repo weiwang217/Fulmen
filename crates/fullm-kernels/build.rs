@@ -192,7 +192,7 @@ fn build_cuda(csrc: &Path, cutlass: bool) {
     // link order: callers before callees (the backend calls the CUTLASS and FA3 libraries; the
     // selftest and the C ABI helpers call the backend)
     let rank = |p: &Path| match p.file_stem().and_then(|s| s.to_str()) {
-        Some("cutlass_ops") | Some("int4_gemm") | Some("thin8") => 2,
+        Some("cutlass_ops") | Some("int4_gemm") | Some("thin8") | Some("kv4_attn") | Some("kv8_attn") => 2,
         Some("fa3_mla") => 3, // calls fa3_attention's scheduler metadata kernel
         Some("fa3_attention") => 4,
         Some("cuda_backend") => 1,
@@ -221,7 +221,7 @@ fn build_cuda(csrc: &Path, cutlass: bool) {
             .map(|f| {
                 let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 let fa3 = matches!(stem, "fa3_attention" | "fa3_mla");
-                let b = base(fa3, matches!(stem, "fa3_attention" | "fa3_mla" | "cutlass_ops" | "int4_gemm" | "thin8"));
+                let b = base(fa3, matches!(stem, "fa3_attention" | "fa3_mla" | "cutlass_ops" | "int4_gemm" | "thin8" | "kv4_attn" | "kv8_attn"));
                 let (cache, out, nvcc_version, include_dirs, cutlass_id) =
                     (&cache, &out, &nvcc_version, &include_dirs, &cutlass_id);
                 sc.spawn(move || {

@@ -34,6 +34,8 @@ struct KernelTable {
     bool cutlass_bf16 = false;  // the grouped GEMMs of the prefill experts: bf16
     bool cutlass_fp8 = false;   // ... blockwise fp8
     bool int4_gemm = false;     // the int4 experts' prefill GEMM (FULLM_NO_INT4_GEMM=1: off)
+    bool kv4_wg = false;        // the int4 KV cache's wgmma decode attention (kv4_attn.cu; FULLM_KV4_WG=0: off)
+    bool kv8_wg = false;        // the e4m3 cache's decoding rows on wgmma, fp16 Q and P (kv8_attn.cu; FULLM_KV8_WG=0: off)
 
     static KernelTable make(const cudaDeviceProp &prop) {
         KernelTable t;
@@ -51,6 +53,8 @@ struct KernelTable {
         t.cutlass_bf16 = hopper && cutlass_ops::available();
         t.cutlass_fp8 = hopper && cutlass_ops::fp8_available();
         t.int4_gemm = hopper && !env_on("FULLM_NO_INT4_GEMM", false) && int4_gemm::available();
+        t.kv4_wg = hopper && kv4wg::available();
+        t.kv8_wg = hopper && kv8wg::available();
         return t;
     }
     bool fa3_at(int64_t D) const { return D == 64 ? fa3[0] : D == 128 ? fa3[1] : false; }
@@ -66,6 +70,8 @@ struct KernelTable {
         if (cutlass_bf16) s += " cutlass";
         if (cutlass_fp8) s += " cutlass-fp8";
         if (int4_gemm) s += " int4-gemm";
+        if (kv4_wg) s += " kv4-wg";
+        if (kv8_wg) s += " kv8-wg";
         if (pdl) s += " pdl";
         if (s.back() == ':') s += " generic";
         return s;
