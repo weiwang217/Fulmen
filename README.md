@@ -17,6 +17,7 @@ backends. Inkling 2 runs its steps on the Apple GPU (Metal) on a Mac, and on a C
 It serves an OpenAI-compatible API with these features:
 
 - chat and completions, streamed;
+- `n` samples per request, from one pass over the prompt;
 - tool calls (Qwen3, Inkling 2);
 - `response_format` json_schema, enforced on the device;
 - n-gram and EAGLE-3 speculative decoding, and Inkling 2's own draft head (MTP / DSpark);

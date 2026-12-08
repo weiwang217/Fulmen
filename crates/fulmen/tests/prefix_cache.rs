@@ -582,6 +582,125 @@ fn http_cached_tokens_flush_and_metrics() {
     settle(&h, &setup);
 }
 
+/// `n`: a request's samples are engine requests with the seeds seed, seed + 1, ... that share one
+/// prefill of the prompt. Each choice is the reply a request alone gets with that seed, whole or
+/// streamed, and the usage counts the prompt once.
+#[test]
+fn http_n_samples_share_one_prefill() {
+    type Json = serde_json::Value;
+    let setup = Setup { cache: 2048, max_seqs: 8, ..Setup::new(0) };
+    let h = setup.spawn();
+    let state = Arc::new(AppState {
+        engine: h.clone(),
+        tok: Arc::new(ByteTokenizer),
+        model_name: "tiny".into(),
+        special_tokens_in_prompts: false,
+        sampling_defaults: Default::default(),
+        grammars: Default::default(),
+        loras: Default::default(),
+        runtime_lora: false,
+        api_key: None,
+    });
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = rt.block_on(async {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, router(state)).await.unwrap() });
+        addr
+    });
+    let post = |path: &str, body: String| {
+        let (st, b) = http(addr, "POST", path, &body);
+        assert_eq!(st, 200, "{b}");
+        b
+    };
+    let json = |b: &str| serde_json::from_str::<Json>(b).unwrap();
+    let chunks = |b: &str| -> Vec<Json> {
+        b.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]").map(json).collect()
+    };
+    let ids =
+        |c: &Json| -> Vec<u64> { c["token_ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect() };
+    let prompt = serde_json::to_string(&Rng(77).tokens(61)).unwrap();
+    let ask = |extra: &str| {
+        let fixed = r#""max_tokens": 6, "temperature": 1, "ignore_eos": true"#;
+        post("/v1/completions", format!(r#"{{"prompt": {prompt}, {fixed}{extra}}}"#))
+    };
+
+    // four samples of a prompt nothing has cached: one prefill, then the three others' last tokens
+    let v = json(&ask(r#", "seed": 40, "n": 4"#));
+    let choices = v["choices"].as_array().unwrap().clone();
+    assert_eq!(choices.len(), 4);
+    assert!(choices.iter().enumerate().all(|(i, c)| c["index"] == i && ids(c).len() == 6), "{choices:?}");
+    let usage = |u: &Json| {
+        let cached = u["prompt_tokens_details"]["cached_tokens"].as_u64();
+        (u["prompt_tokens"].as_u64(), u["completion_tokens"].as_u64(), u["total_tokens"].as_u64(), cached)
+    };
+    assert_eq!(usage(&v["usage"]), (Some(61), Some(24), Some(85), Some(0)));
+    // (a sample that arrives while the first is within two pages of the prompt's end does not wait
+    // for it, and computes those pages too)
+    let prefilled = h.stats().prefill_tokens;
+    assert!(prefilled <= 61 + 3 * 2 * PAGE as u64, "prefilled {prefilled} tokens");
+    let distinct: std::collections::HashSet<Vec<u64>> = choices.iter().map(ids).collect();
+    assert!(distinct.len() > 1, "four seeds, one reply: {choices:?}");
+    for (i, c) in choices.iter().enumerate() {
+        let one = json(&ask(&format!(r#", "seed": {}"#, 40 + i)));
+        assert_eq!(one["choices"].as_array().unwrap().len(), 1);
+        assert_eq!(ids(&one["choices"][0]), ids(c), "sample {i} against a request alone with its seed");
+    }
+
+    // streamed: every chunk names its sample, and the request's usage comes once, with the last chunk
+    let stream = chunks(&ask(r#", "seed": 40, "n": 4, "stream": true"#));
+    for (i, c) in choices.iter().enumerate() {
+        let mine: Vec<&Json> = stream.iter().map(|v| &v["choices"][0]).filter(|c| c["index"] == i).collect();
+        assert_eq!(mine.iter().flat_map(|c| ids(c)).collect::<Vec<_>>(), ids(c), "streamed sample {i}");
+        assert_eq!(mine.iter().filter(|c| c["finish_reason"] == "length").count(), 1);
+    }
+    let with_usage: Vec<usize> = (0..stream.len()).filter(|&k| stream[k].get("usage").is_some()).collect();
+    assert_eq!(with_usage, vec![stream.len() - 1]);
+    // (cached by now: the earlier requests left the prompt's whole pages)
+    assert_eq!(usage(&stream[stream.len() - 1]["usage"]), (Some(61), Some(24), Some(85), Some(60)));
+
+    // more samples than sequence slots: the rest wait their turn
+    let v = json(&post(
+        "/v1/completions",
+        format!(r#"{{"prompt": {prompt}, "max_tokens": 3, "temperature": 0, "ignore_eos": true, "n": 12}}"#),
+    ));
+    let many = v["choices"].as_array().unwrap();
+    assert_eq!(many.len(), 12);
+    assert!(many.iter().enumerate().all(|(i, c)| c["index"] == i && ids(c) == ids(&many[0])), "{many:?}");
+    assert_eq!(v["usage"]["completion_tokens"], 36);
+
+    // chat: a message per sample; streamed, each sample's role chunk comes first
+    let chat = |extra: &str| {
+        let fixed = r#""max_tokens": 3, "temperature": 0, "ignore_eos": true, "n": 2"#;
+        post(
+            "/v1/chat/completions",
+            format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}], {fixed}{extra}}}"#),
+        )
+    };
+    let v = json(&chat(""));
+    let c = v["choices"].as_array().unwrap();
+    assert_eq!((c.len(), c[0]["index"].as_u64(), c[1]["index"].as_u64()), (2, Some(0), Some(1)));
+    assert_eq!(c[0]["message"], c[1]["message"], "temperature 0: one reply twice");
+    assert_eq!(v["usage"]["completion_tokens"], 6);
+    let stream = chunks(&chat(r#", "stream": true"#));
+    for i in 0..2 {
+        assert_eq!(stream[i]["choices"][0]["index"], i);
+        assert_eq!(stream[i]["choices"][0]["delta"]["role"], "assistant");
+        let ends =
+            stream.iter().filter(|v| v["choices"][0]["index"] == i && v["choices"][0]["finish_reason"] == "length");
+        assert_eq!(ends.count(), 1);
+    }
+    assert_eq!(stream.iter().filter(|v| v.get("usage").is_some()).count(), 1);
+    assert_eq!(stream[stream.len() - 1]["usage"]["completion_tokens"], 6);
+
+    for bad in [0, 129] {
+        let (st, b) = http(addr, "POST", "/v1/completions", &format!(r#"{{"prompt": [1, 2], "n": {bad}}}"#));
+        assert_eq!(st, 400, "n = {bad}: {b}");
+        assert!(b.contains("n must be from 1 to 128"), "{b}");
+    }
+    settle(&h, &setup);
+}
+
 /// Heavy preemption: admission made very optimistic (conservativeness 0.05: outputs estimated at
 /// ~4% of max_tokens), half the requests generating 40-60 tokens from short prompts, half
 /// prefilling 50-80-token prompts over several steps (victims are often mid-prefill), in small

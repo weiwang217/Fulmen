@@ -92,9 +92,6 @@ struct SamplingFields {
 impl SamplingFields {
     /// `chat`: which endpoint's `logprobs` (a flag with top_logprobs, or a count).
     fn params(&self, tok: &dyn Tokenizer, d: &SamplingDefaults, chat: bool) -> Result<SamplingParams, String> {
-        if self.n.unwrap_or(1) != 1 {
-            return Err("only n = 1 is supported".into());
-        }
         let vocab = tok.vocab_size();
         if let Some(&t) = self.stop_token_ids.iter().find(|&&t| t as usize >= vocab) {
             return Err(format!("stop_token_ids: token {t} is outside the vocabulary ({vocab})"));
@@ -172,6 +169,14 @@ impl SamplingFields {
             }),
             stop_token_ids: stop,
         })
+    }
+
+    /// `n`: how many samples of the reply the request asks for (`submit_samples`).
+    fn samples(&self) -> Result<usize, String> {
+        match self.n.unwrap_or(1) {
+            n if (1..=MAX_N).contains(&n) => Ok(n),
+            n => Err(format!("n must be from 1 to {MAX_N}, got {n}")),
+        }
     }
 
     /// The guided-decoding fields as a grammar, when one is set.
@@ -367,6 +372,66 @@ fn usage_json(u: &Usage) -> Value {
            "prompt_tokens_details": {"cached_tokens": u.cached_tokens}})
 }
 
+/// The most samples (`n`) one request may ask for: OpenAI's limit.
+const MAX_N: usize = 128;
+
+/// A request's usage over its samples: the prompt once, every sample's output, and the prompt
+/// tokens the cache held before the request (the later samples hit the first one's pages, which
+/// is this request's own work).
+fn total_usage(samples: &[Usage]) -> Usage {
+    Usage {
+        prompt_tokens: samples.first().map_or(0, |u| u.prompt_tokens),
+        completion_tokens: samples.iter().map(|u| u.completion_tokens).sum(),
+        cached_tokens: samples.iter().map(|u| u.cached_tokens).min().unwrap_or(0),
+    }
+}
+
+/// Each of a request's `n` samples' stop strings and constraint (`grammar`, held from `after`: see
+/// `constraint`), all checked before any sample is queued.
+#[allow(clippy::type_complexity)]
+fn sample_parts(
+    st: &AppState,
+    fields: &SamplingFields,
+    n: usize,
+    grammar: Option<TopLevelGrammar>,
+    after: Option<u32>,
+) -> Result<(Vec<StopStrings>, Vec<Option<Box<dyn Constraint>>>), String> {
+    let mut parts = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for _ in 0..n {
+        parts.0.push(fields.stop_strings()?);
+        parts.1.push(grammar.clone().map(|g| constraint(st, g, after)).transpose()?);
+    }
+    Ok(parts)
+}
+
+/// A request's samples, in index order: each an engine request of its own, with the seeds seed,
+/// seed + 1, ... and its own constraint (one entry of `guides` each). The prompt is still computed
+/// once. The engine admits the later samples when the first has computed the prompt's pages,
+/// which they then share (the prefix cache; `Engine::prefilling_shared`), so each of them computes
+/// the prompt's last partial page only. A model without a prefix cache computes the prompt per sample.
+fn submit_samples(
+    st: &AppState,
+    prompt: &[u32],
+    params: &SamplingParams,
+    guides: Vec<Option<Box<dyn Constraint>>>,
+) -> Result<Vec<(UnboundedReceiver<Event>, Cancel)>, String> {
+    (guides.into_iter().enumerate())
+        .map(|(i, guide)| {
+            let params = SamplingParams { seed: params.seed.wrapping_add(i as u64), ..params.clone() };
+            st.engine
+                .submit_constrained(Request { prompt: prompt.to_vec(), params }, guide)
+                .map_err(|e| format!("{e:#}"))
+        })
+        .collect()
+}
+
+/// The samples' events as one stream, each with its sample's index.
+fn merged(rxs: Vec<UnboundedReceiver<Event>>) -> impl Stream<Item = (usize, Event)> + Send {
+    stream::select_all(rxs.into_iter().enumerate().map(|(i, rx)| {
+        stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|ev| (ev, rx)) }).map(move |ev| (i, ev)).boxed()
+    }))
+}
+
 fn parse<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, String> {
     serde_json::from_slice(body).map_err(|e| format!("invalid request body: {e}"))
 }
@@ -402,86 +467,99 @@ pub(super) async fn completions(State(st): State<Arc<AppState>>, body: Bytes) ->
         Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, e),
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenizer: {e}")),
     };
-    let (params, stops) = match req
+    let (params, n) = match req
         .sampling
         .params(tok.as_ref(), &st.sampling_defaults, false)
         .map(|p| SamplingParams { lora: lora_slot(&st, req.model.as_deref()), ..p })
-        .and_then(|p| Ok((p, req.sampling.stop_strings()?)))
+        .and_then(|p| Ok((p, req.sampling.samples()?)))
     {
         Ok(p) => p,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
-    let guide = match req.sampling.guided().and_then(|g| g.map(|g| constraint(&st, g, None)).transpose()) {
-        Ok(c) => c,
+    let grammar = match req.sampling.guided() {
+        Ok(g) => g,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
-    let (rx, cancel) = match st.engine.submit_constrained(Request { prompt, params }, guide) {
-        Ok(r) => r,
-        Err(e) => return error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    let queued = sample_parts(&st, &req.sampling, n, grammar, None)
+        .and_then(|(stops, guides)| Ok((submit_samples(&st, &prompt, &params, guides)?, stops)));
+    let (rxs, mut outs): (Vec<_>, Vec<_>) = match queued {
+        Ok((subs, stops)) => (subs.into_iter().zip(stops))
+            .map(|((rx, cancel), stops)| (rx, Output::new(tok.clone(), None, stops, cancel)))
+            .unzip(),
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     let (id, created, model) = (new_id("cmpl"), now(), st.model_name.clone());
-    let mut out = Output::new(tok, None, stops, cancel);
 
     if !req.sampling.stream {
-        let (pieces, reason, usage) = drain(rx, &mut out).await;
-        if let FinishReason::Error(e) = &reason {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, e);
+        // drained together: a sample's stop string cancels it while the others still write
+        let done = futures::future::join_all(rxs.into_iter().zip(&mut outs).map(|(rx, out)| drain(rx, out))).await;
+        let (mut choices, mut usages) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for (i, ((pieces, reason, usage), out)) in done.into_iter().zip(&mut outs).enumerate() {
+            if let FinishReason::Error(e) = &reason {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+            let text: String = pieces.into_iter().map(|(_, s)| s).collect();
+            let (finish, usage) = out.report(&reason, &usage);
+            usages.push(usage);
+            let logprobs = out.completion_logprobs().unwrap_or(Value::Null);
+            choices.push(json!({"index": i, "text": text, "token_ids": out.ids, "logprobs": logprobs,
+                                "finish_reason": finish, "stop_reason": out.stop_reason()}));
         }
-        let text: String = pieces.into_iter().map(|(_, s)| s).collect();
-        let (finish, usage) = out.report(&reason, &usage);
-        let logprobs = out.completion_logprobs().unwrap_or(Value::Null);
         return Json(json!({
             "id": id, "object": "text_completion", "created": created, "model": model,
-            "choices": [{"index": 0, "text": text, "token_ids": out.ids, "logprobs": logprobs,
-                         "finish_reason": finish, "stop_reason": out.stop_reason()}],
-            "usage": usage_json(&usage),
+            "choices": choices,
+            "usage": usage_json(&total_usage(&usages)),
         }))
         .into_response();
     }
 
-    let chunk = move |text: String, ids: Vec<u32>, finish: Option<&str>, usage: Option<&Usage>| {
+    let chunk = move |i: usize, text: String, ids: Vec<u32>, finish: Option<&str>, usage: Option<&Usage>| {
         let mut v = json!({
             "id": id, "object": "text_completion", "created": created, "model": model,
-            "choices": [{"index": 0, "text": text, "token_ids": ids, "logprobs": null, "finish_reason": finish}],
+            "choices": [{"index": i, "text": text, "token_ids": ids, "logprobs": null, "finish_reason": finish}],
         });
         if let Some(u) = usage {
             v["usage"] = usage_json(u);
         }
         v
     };
-    let events =
-        stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|ev| (ev, rx)) }).map(move |ev| -> Vec<Value> {
-            match ev {
-                Event::Logprobs(lp) => {
-                    out.logprobs(lp);
-                    Vec::new()
-                }
-                Event::Token(_) if out.stopped() => Vec::new(), // generated before the cancel took
-                Event::Token(t) => {
-                    let text: String = out.token(t).into_iter().map(|(_, s)| s).collect();
-                    let mut c = chunk(text, vec![t], None, None);
-                    if let Some(lp) = out.completion_logprobs() {
-                        c["choices"][0]["logprobs"] = lp;
-                    }
-                    vec![c]
-                }
-                Event::Finished { reason, usage } => {
-                    let mut v = Vec::new();
-                    if let FinishReason::Error(e) = &reason {
-                        v.push(json!({"error": {"message": e, "type": "server_error"}}));
-                    }
-                    let text: String = out.finish().into_iter().map(|(_, s)| s).collect();
-                    let (finish, usage) = out.report(&reason, &usage);
-                    let mut last = chunk(text, vec![], Some(finish), Some(&usage));
-                    last["choices"][0]["stop_reason"] = out.stop_reason();
-                    if let Some(lp) = out.completion_logprobs() {
-                        last["choices"][0]["logprobs"] = lp;
-                    }
-                    v.push(last);
-                    v
-                }
+    // the usage of the samples that finished: the request's goes out with the last one's last chunk
+    let mut usages = Vec::with_capacity(n);
+    let events = merged(rxs).map(move |(i, ev)| -> Vec<Value> {
+        let out = &mut outs[i];
+        match ev {
+            Event::Logprobs(lp) => {
+                out.logprobs(lp);
+                Vec::new()
             }
-        });
+            Event::Token(_) if out.stopped() => Vec::new(), // generated before the cancel took
+            Event::Token(t) => {
+                let text: String = out.token(t).into_iter().map(|(_, s)| s).collect();
+                let mut c = chunk(i, text, vec![t], None, None);
+                if let Some(lp) = out.completion_logprobs() {
+                    c["choices"][0]["logprobs"] = lp;
+                }
+                vec![c]
+            }
+            Event::Finished { reason, usage } => {
+                let mut v = Vec::new();
+                if let FinishReason::Error(e) = &reason {
+                    v.push(json!({"error": {"message": e, "type": "server_error"}}));
+                }
+                let text: String = out.finish().into_iter().map(|(_, s)| s).collect();
+                let (finish, usage) = out.report(&reason, &usage);
+                usages.push(usage);
+                let total = (usages.len() == n).then(|| total_usage(&usages));
+                let mut last = chunk(i, text, vec![], Some(finish), total.as_ref());
+                last["choices"][0]["stop_reason"] = out.stop_reason();
+                if let Some(lp) = out.completion_logprobs() {
+                    last["choices"][0]["logprobs"] = lp;
+                }
+                v.push(last);
+                v
+            }
+        }
+    });
     sse(events)
 }
 
@@ -541,11 +619,11 @@ pub(super) async fn chat_completions(State(st): State<Arc<AppState>>, body: Byte
     if step_trace() {
         tracing::info!("tokenized {} tokens in {:.3} ms", prompt.len(), t_tok.elapsed().as_secs_f64() * 1e3);
     }
-    let (params, stops) = match req
+    let (params, n) = match req
         .sampling
         .params(tok.as_ref(), &st.sampling_defaults, true)
         .map(|p| SamplingParams { lora: lora_slot(&st, req.model.as_deref()), ..p })
-        .and_then(|p| Ok((p, req.sampling.stop_strings()?)))
+        .and_then(|p| Ok((p, req.sampling.samples()?)))
     {
         Ok(p) => p,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
@@ -579,64 +657,72 @@ pub(super) async fn chat_completions(State(st): State<Arc<AppState>>, body: Byte
         Some(c) => Some(c.text),
         None => (markers.starts_in_reasoning && markers.think_end.len() == 1).then(|| markers.think_end[0]),
     };
-    let guide = match grammars.pop().map(|g| constraint(&st, g, after)).transpose() {
-        Ok(c) => c,
+    let queued = sample_parts(&st, &req.sampling, n, grammars.pop(), after)
+        .and_then(|(stops, guides)| Ok((submit_samples(&st, &prompt, &params, guides)?, stops)));
+    let (rxs, mut outs): (Vec<_>, Vec<_>) = match queued {
+        Ok((subs, stops)) => (subs.into_iter().zip(stops))
+            .map(|((rx, cancel), stops)| {
+                let mut out = Output::new(tok.clone(), Some(ChatStream::new(markers.clone())), stops, cancel);
+                out.tools = tool_ids.map(|(open, close)| ToolCalls { open, close, ..Default::default() });
+                (rx, out)
+            })
+            .unzip(),
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
-    };
-    let (rx, cancel) = match st.engine.submit_constrained(Request { prompt, params }, guide) {
-        Ok(r) => r,
-        Err(e) => return error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
     let (id, created, model) = (new_id("chatcmpl"), now(), st.model_name.clone());
     // (a reply in messages reports the reasoning it has, thinking asked for or not)
     let by_message = markers.channels.is_some();
     let reasons = (opts.thinking && !markers.think_end.is_empty()) || by_message;
     let trim = markers.trim_newlines;
-    let mut out = Output::new(tok, Some(ChatStream::new(markers)), stops, cancel);
-    out.tools = tool_ids.map(|(open, close)| ToolCalls { open, close, ..Default::default() });
 
     if !req.sampling.stream {
-        let (pieces, reason, usage) = drain(rx, &mut out).await;
-        if let FinishReason::Error(e) = &reason {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
-        let (mut reasoning, mut content) = (String::new(), String::new());
-        for (ch, s) in pieces {
-            if ch == Channel::Reasoning {
-                reasoning += &s
-            } else {
-                content += &s
+        // drained together: a sample's stop string cancels it while the others still write
+        let done = futures::future::join_all(rxs.into_iter().zip(&mut outs).map(|(rx, out)| drain(rx, out))).await;
+        let (mut choices, mut usages) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for (i, ((pieces, reason, usage), out)) in done.into_iter().zip(&mut outs).enumerate() {
+            if let FinishReason::Error(e) = &reason {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, e);
             }
+            let (mut reasoning, mut content) = (String::new(), String::new());
+            for (ch, s) in pieces {
+                if ch == Channel::Reasoning {
+                    reasoning += &s
+                } else {
+                    content += &s
+                }
+            }
+            if trim {
+                reasoning = reasoning.trim_matches('\n').to_string();
+                content = content.trim_start_matches('\n').to_string();
+            }
+            let calls = out.tools.as_ref().map(|t| t.calls.clone()).unwrap_or_default();
+            // the whitespace around calls (the template's, or a forced call's leading run) is no reply
+            let content = if content.trim().is_empty() && !calls.is_empty() { Value::Null } else { json!(content) };
+            let mut message = json!({"role": "assistant", "content": content});
+            if reasons && !(by_message && reasoning.is_empty()) {
+                message["reasoning_content"] = json!(reasoning);
+            }
+            if !calls.is_empty() {
+                message["tool_calls"] = json!(calls);
+            }
+            let (finish, usage) = out.report(&reason, &usage);
+            usages.push(usage);
+            let logprobs = out.chat_logprobs().unwrap_or(Value::Null);
+            choices.push(json!({"index": i, "message": message, "logprobs": logprobs, "finish_reason": finish,
+                                "stop_reason": out.stop_reason()}));
         }
-        if trim {
-            reasoning = reasoning.trim_matches('\n').to_string();
-            content = content.trim_start_matches('\n').to_string();
-        }
-        let calls = out.tools.as_ref().map(|t| t.calls.clone()).unwrap_or_default();
-        // the whitespace around calls (the template's, or a forced call's leading run) is no reply
-        let content = if content.trim().is_empty() && !calls.is_empty() { Value::Null } else { json!(content) };
-        let mut message = json!({"role": "assistant", "content": content});
-        if reasons && !(by_message && reasoning.is_empty()) {
-            message["reasoning_content"] = json!(reasoning);
-        }
-        if !calls.is_empty() {
-            message["tool_calls"] = json!(calls);
-        }
-        let (finish, usage) = out.report(&reason, &usage);
-        let logprobs = out.chat_logprobs().unwrap_or(Value::Null);
         return Json(json!({
             "id": id, "object": "chat.completion", "created": created, "model": model,
-            "choices": [{"index": 0, "message": message, "logprobs": logprobs, "finish_reason": finish,
-                         "stop_reason": out.stop_reason()}],
-            "usage": usage_json(&usage),
+            "choices": choices,
+            "usage": usage_json(&total_usage(&usages)),
         }))
         .into_response();
     }
 
-    let chunk = move |delta: Value, finish: Option<&str>, usage: Option<&Usage>| {
+    let chunk = move |i: usize, delta: Value, finish: Option<&str>, usage: Option<&Usage>| {
         let mut v = json!({
             "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            "choices": [{"index": i, "delta": delta, "finish_reason": finish}],
         });
         if let Some(u) = usage {
             v["usage"] = usage_json(u);
@@ -647,49 +733,50 @@ pub(super) async fn chat_completions(State(st): State<Arc<AppState>>, body: Byte
         Channel::Reasoning => json!({"reasoning_content": s}),
         Channel::Content => json!({"content": s}),
     };
-    let first = stream::once(futures::future::ready(vec![chunk.clone()(
-        json!({"role": "assistant", "content": ""}),
-        None,
-        None,
-    )]));
-    let body =
-        stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|ev| (ev, rx)) }).map(move |ev| -> Vec<Value> {
-            match ev {
-                Event::Logprobs(lp) => {
-                    out.logprobs(lp);
-                    Vec::new()
-                }
-                Event::Token(_) if out.stopped() => Vec::new(), // generated before the cancel took
-                Event::Token(t) => {
-                    let mut v: Vec<Value> =
-                        out.token(t).into_iter().map(|(ch, s)| chunk(delta(ch, s), None, None)).collect();
-                    v.extend(out.new_calls().into_iter().map(|c| chunk(json!({"tool_calls": [c]}), None, None)));
-                    // a token's log-probabilities go with the first chunk sent after it (its text
-                    // may be held back: a partial character, a possible stop string)
-                    if let Some(first) = v.first_mut() {
-                        if let Some(lp) = out.chat_logprobs() {
-                            first["choices"][0]["logprobs"] = lp;
-                        }
-                    }
-                    v
-                }
-                Event::Finished { reason, usage } => {
-                    let mut v: Vec<Value> =
-                        out.finish().into_iter().map(|(ch, s)| chunk(delta(ch, s), None, None)).collect();
-                    if let FinishReason::Error(e) = &reason {
-                        v.push(json!({"error": {"message": e, "type": "server_error"}}));
-                    }
-                    let (finish, usage) = out.report(&reason, &usage);
-                    let mut last = chunk(json!({}), Some(finish), Some(&usage));
-                    last["choices"][0]["stop_reason"] = out.stop_reason();
-                    if let Some(lp) = out.chat_logprobs() {
-                        last["choices"][0]["logprobs"] = lp;
-                    }
-                    v.push(last);
-                    v
-                }
+    let roles = (0..n).map(|i| chunk.clone()(i, json!({"role": "assistant", "content": ""}), None, None)).collect();
+    let first = stream::once(futures::future::ready(roles));
+    // the usage of the samples that finished: the request's goes out with the last one's last chunk
+    let mut usages = Vec::with_capacity(n);
+    let body = merged(rxs).map(move |(i, ev)| -> Vec<Value> {
+        let out = &mut outs[i];
+        match ev {
+            Event::Logprobs(lp) => {
+                out.logprobs(lp);
+                Vec::new()
             }
-        });
+            Event::Token(_) if out.stopped() => Vec::new(), // generated before the cancel took
+            Event::Token(t) => {
+                let mut v: Vec<Value> =
+                    out.token(t).into_iter().map(|(ch, s)| chunk(i, delta(ch, s), None, None)).collect();
+                v.extend(out.new_calls().into_iter().map(|c| chunk(i, json!({"tool_calls": [c]}), None, None)));
+                // a token's log-probabilities go with the first chunk sent after it (its text
+                // may be held back: a partial character, a possible stop string)
+                if let Some(first) = v.first_mut() {
+                    if let Some(lp) = out.chat_logprobs() {
+                        first["choices"][0]["logprobs"] = lp;
+                    }
+                }
+                v
+            }
+            Event::Finished { reason, usage } => {
+                let mut v: Vec<Value> =
+                    out.finish().into_iter().map(|(ch, s)| chunk(i, delta(ch, s), None, None)).collect();
+                if let FinishReason::Error(e) = &reason {
+                    v.push(json!({"error": {"message": e, "type": "server_error"}}));
+                }
+                let (finish, usage) = out.report(&reason, &usage);
+                usages.push(usage);
+                let total = (usages.len() == n).then(|| total_usage(&usages));
+                let mut last = chunk(i, json!({}), Some(finish), total.as_ref());
+                last["choices"][0]["stop_reason"] = out.stop_reason();
+                if let Some(lp) = out.chat_logprobs() {
+                    last["choices"][0]["logprobs"] = lp;
+                }
+                v.push(last);
+                v
+            }
+        }
+    });
     sse(first.chain(body))
 }
 
