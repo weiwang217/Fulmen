@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["crates/fullm-kernels", "crates/fullm"]
+members = ["crates/fulmen-kernels", "crates/fulmen"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.87"
-repository = "https://github.com/weiwang217/FuLLM"
-homepage = "https://github.com/weiwang217/FuLLM"
+repository = "https://github.com/weiwang217/Fulmen"
+homepage = "https://github.com/weiwang217/Fulmen"
 
 [workspace.dependencies]
 anyhow = "1"

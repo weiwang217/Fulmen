@@ -407,7 +407,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "fullm"
+name = "fulmen"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -416,7 +416,7 @@ dependencies = [
  "chrono",
  "clap",
  "fancy-regex",
- "fullm-kernels",
+ "fulmen-kernels",
  "futures",
  "half",
  "libc",
@@ -435,7 +435,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "fullm-kernels"
+name = "fulmen-kernels"
 version = "0.1.0"
 dependencies = [
  "cc",

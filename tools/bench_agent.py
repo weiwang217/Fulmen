@@ -27,9 +27,9 @@ reply is fed back as text: re-tokenising may change a token at the join, as it w
 Every run starts its prompts with a tag of its own, so a server's cache from earlier runs cannot help,
 while sessions within a run share the system prompt as real ones would.
 
-Cached tokens come from usage.prompt_tokens_details.cached_tokens: fullm always reports it, vLLM with
+Cached tokens come from usage.prompt_tokens_details.cached_tokens: fulmen always reports it, vLLM with
 --enable-prompt-tokens-details, SGLang with --enable-cache-report ("n/a" otherwise). Give every engine the
-same KV budget (vLLM --num-gpu-blocks-override, SGLang --max-total-tokens, fullm --cache-tokens), or the
+same KV budget (vLLM --num-gpu-blocks-override, SGLang --max-total-tokens, fulmen --cache-tokens), or the
 comparison measures cache sizes, not caches. Standard library only.
 
 Usage: bench_agent.py --url http://localhost:8000 --model NAME [--scenario sessions,fanout,users]

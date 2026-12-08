@@ -5,7 +5,7 @@ repeat their prompts to different degrees (an agent's edits and quotes, down to 
 concurrencies.
 
 Per server (--url, one or more): output tokens/s aggregate and per request, by concurrency and over every prompt
-kind, plus the drafts verified and accepted when the server reports them (fullm's /metrics spec_drafted and
+kind, plus the drafts verified and accepted when the server reports them (fulmen's /metrics spec_drafted and
 spec_accepted). With two servers or more, every reply is first compared with the first server's (one request at
 a time): speculation must not change a token on a backend whose rows do not depend on the batch, and may change a
 few late tokens where they do. Requests are greedy unless --temperature is set; then every request carries a seed
@@ -178,7 +178,7 @@ COUNTERS = ("spec_drafted", "spec_accepted", "spec_drafted_global", "spec_accept
 
 
 def counters(url):
-    """fullm's speculation counters (COUNTERS) from its /metrics, or None"""
+    """fulmen's speculation counters (COUNTERS) from its /metrics, or None"""
     try:
         with urllib.request.urlopen(url + "/metrics", timeout=30) as r:
             e = json.load(r).get("engine", {})

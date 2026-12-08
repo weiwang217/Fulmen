@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """eagle3_ref.py - EAGLE-3 drafts in torch, as vLLM computes them (Eagle3LlamaForCausalLM), for any head checkpoint
-and transformers target: the reference fullm's draft head is compared with.
+and transformers target: the reference fulmen's draft head is compared with.
 
 Ref(target_dir, head_dir).drafts(ctx, next, k) -> (ids, margins): the head reads positions 0..len(ctx)-1, position j
 with token t(j+1) (ctx[j+1], then `next` at the last) and the target's taps at j, then drafts k tokens greedily, each
@@ -14,7 +14,7 @@ vocabulary uses the target's lm_head (and ids as they are); else its own lm_head
 target's embedding. Head weights rounded to bf16 (vLLM casts to the model dtype), computed in fp32.
 
 kv_bf16: every layer's keys and values (the target's, after RoPE, and the head's) rounded to bf16 before attention
-reads them, as a bf16 KV cache stores them (fullm's default cache): the reference for that configuration.
+reads them, as a bf16 KV cache stores them (fulmen's default cache): the reference for that configuration.
 """
 import json
 import math
@@ -41,7 +41,7 @@ def rms(x, w, eps):
 
 
 def rope(x, pos, inv):  # x [T][H][D], rotate_half (Llama / Qwen)
-    ang = pos[:, None].float() * inv[None, :]  # f32, as transformers, vLLM and fullm compute it
+    ang = pos[:, None].float() * inv[None, :]  # f32, as transformers, vLLM and fulmen compute it
     cos = torch.cat([ang.cos(), ang.cos()], -1)[:, None, :]
     sin = torch.cat([ang.sin(), ang.sin()], -1)[:, None, :]
     h = x.shape[-1] // 2

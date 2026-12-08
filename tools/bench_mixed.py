@@ -112,7 +112,7 @@ QUESTIONS = [
 
 
 def flush(url):
-    """empty the server's prefix cache: fullm and SGLang's /flush_cache, vLLM's /reset_prefix_cache"""
+    """empty the server's prefix cache: fulmen and SGLang's /flush_cache, vLLM's /reset_prefix_cache"""
     for path in ("/flush_cache", "/reset_prefix_cache"):
         try:
             with urllib.request.urlopen(urllib.request.Request(url + path, data=b"", method="POST"), timeout=120) as r:

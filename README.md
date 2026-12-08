@@ -1,6 +1,6 @@
-# FuLLM
+# Fulmen
 
-FuLLM is a single-GPU LLM inference engine written in Rust and C++/CUDA. It aims at two things:
+Fulmen is a single-GPU LLM inference engine written in Rust and C++/CUDA. It aims at two things:
 
 - **Offer optimal performance when the model fits in one GPU with custom CUDA kernel backends.** The workloads are fine-tuned small and
   mid-size models, agent traffic (multi-turn tool calling, structured output, shared prefixes) and
@@ -39,11 +39,11 @@ It serves an OpenAI-compatible API with these features:
 ```
             OpenAI API (chat, completions, tools, json_schema, LoRA, metrics)
                                    |
-   Rust control plane: crates/fullm
+   Rust control plane: crates/fulmen
      scheduler (continuous batching, chunked prefill, preemption), radix prefix cache + DRAM tier,
      speculative decoding (n-gram, EAGLE-3), sampling, tokenizer + chat templates, planner
-                                   |  one C call per step (fullm_exec.h): tokens, positions, pages
-   C++/CUDA executor: crates/fullm-kernels
+                                   |  one C call per step (fulmen_exec.h): tokens, positions, pages
+   C++/CUDA executor: crates/fulmen-kernels
      model graphs: dense (Qwen3 / Llama), Qwen3-MoE, Kimi (KDA + MLA + MoE)
      CUDA: tensor-core GEMVs, CUTLASS grouped GEMMs (bf16, blockwise fp8, int4), FlashAttention-3
        (paged, fp8 KV, MLA prefill at 192/128), chunked KDA prefill on the tensor cores, fused
@@ -74,55 +74,55 @@ freezes once it converges, so outputs repeat run after run; it thaws when the tr
 cargo build --release
 cargo test --release                       # the test suite (CPU backends, tiny fixtures)
 
-# H100 (CUDA 12.x / 13.x toolkit). CUTLASS is header-only; this is the commit FuLLM is tested
+# H100 (CUDA 12.x / 13.x toolkit). CUTLASS is header-only; this is the commit Fulmen is tested
 # with (version 4.8.1, an untagged commit on main); FlashAttention-3 and the grouped GEMMs depend on it.
 git init -q ~/cutlass
 git -C ~/cutlass fetch -q --depth 1 https://github.com/NVIDIA/cutlass 37b77875c76384f175a88381ba04e865eb2715c6
 git -C ~/cutlass checkout -q FETCH_HEAD
-export FULLM_CUTLASS_DIR=~/cutlass
-cargo build --release --features cuda,cutlass -p fullm
-target/release/fullm selftest              # every CUDA op against the CPU backend (~640 checks)
-cargo test --release --features cuda,cutlass -p fullm
+export FULMEN_CUTLASS_DIR=~/cutlass
+cargo build --release --features cuda,cutlass -p fulmen
+target/release/fulmen selftest              # every CUDA op against the CPU backend (~640 checks)
+cargo test --release --features cuda,cutlass -p fulmen
 
 # RTX 50 laptop (sm_120)
-FULLM_CUDA_ARCHS=120 cargo build --release --features cuda
+FULMEN_CUDA_ARCHS=120 cargo build --release --features cuda
 ```
 
 ### Serve
 
 ```bash
 # Qwen3-30B-A3B for tool-calling agents: fp8 experts (blockwise), bf16 KV
-fullm serve --model /data/qwen3-30b --backend cuda --gpu-expert-format fp8b --kv-dtype bf16 \
+fulmen serve --model /data/qwen3-30b --backend cuda --gpu-expert-format fp8b --kv-dtype bf16 \
   --cache-tokens 196608 --step-tokens 8192 --max-seqs 64 --max-context 32768 --served-name qwen3 --port 8000
 
 # Qwen3-30B-A3B for throughput: int4 experts, fp8 KV
-fullm serve --model /data/qwen3-30b --backend cuda --gpu-expert-format int4 --kv-dtype fp8 \
+fulmen serve --model /data/qwen3-30b --backend cuda --gpu-expert-format int4 --kv-dtype fp8 \
   --cache-tokens 786432 --step-tokens 8192 --max-seqs 64 --served-name qwen3 --port 8000
 
 # Kimi Linear 48B, all experts in HBM at 8 bits
-fullm serve --model /data/kimi-linear --backend cuda --gpu-expert-format fp8b --gpu-experts auto \
+fulmen serve --model /data/kimi-linear --backend cuda --gpu-expert-format fp8b --gpu-experts auto \
   --cache-tokens 65536 --max-seqs 64 --served-name kimi-linear --port 8000
 
 # Kimi Linear 48B at bf16 (94 GB of experts): as many experts as fit in HBM, placed by routing
 # frequency, the rest on the CPU pool
-fullm serve --model /data/kimi-linear --backend cuda --gpu-expert-format bf16 --gpu-experts auto \
+fulmen serve --model /data/kimi-linear --backend cuda --gpu-expert-format bf16 --gpu-experts auto \
   --cache-tokens 65536 --max-seqs 64 --served-name kimi-linear --port 8000
 
 # many LoRA adapters on one base (a request picks one with "model": NAME)
-fullm serve --model /data/qwen3-8b --backend cuda --lora sql=/data/lora-sql --lora support=/data/lora-support
+fulmen serve --model /data/qwen3-8b --backend cuda --lora sql=/data/lora-sql --lora support=/data/lora-support
 
 # CPU backend (e.g. on a Mac)
-fullm serve --model /data/qwen3-0.6b --backend cpu --max-seqs 8 --served-name qwen3 --port 8000
+fulmen serve --model /data/qwen3-0.6b --backend cpu --max-seqs 8 --served-name qwen3 --port 8000
 
 # Inkling 2 Mini on a Mac: the steps run on the Apple GPU; drafts from the model's own head;
 # the dense matrices as int8 (leave --trunk and --head out to keep them bf16, as released)
-fullm serve --model ~/models/inkling2-mini --backend cpu --step-tokens 1024 --page 16 --cache-tokens 8192 \
+fulmen serve --model ~/models/inkling2-mini --backend cpu --step-tokens 1024 --page 16 --cache-tokens 8192 \
   --trunk int8 --head int8 --spec-tokens 7 --spec-eagle-tokens 7 --port 8000
 
 # Inkling 2 Mini on a CUDA GPU (the steps on the GPU, f32 activations and KV cache; an extra row
 # of drafts costs a fifth of a step there, so short drafts pay best). The dense matrices and the
 # lm_head are int8 by default here (--trunk bf16 keeps both bf16, as released)
-fullm serve --model /data/inkling2-mini --backend cuda --step-tokens 1024 --page 16 --cache-tokens 8192 \
+fulmen serve --model /data/inkling2-mini --backend cuda --step-tokens 1024 --page 16 --cache-tokens 8192 \
   --spec-tokens 3 --spec-eagle-tokens 3 --port 8000
 ```
 
@@ -142,20 +142,20 @@ Useful flags:
 | `--int4-checkpoint DIR` | GPTQ int4 experts |
 | `--activations exact` | fp32 activations for small-batch GEMVs |
 | `--no-cuda-graphs` | runs every step op by op |
-| `--api-key KEY` | requires `Authorization: Bearer KEY` on every route but `/health` (or `FULLM_API_KEY`) |
+| `--api-key KEY` | requires `Authorization: Bearer KEY` on every route but `/health` (or `FULMEN_API_KEY`) |
 | `--allow-runtime-lora` | serves `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` (off by default: with it, any client can have the server read an adapter from a path) |
 
 Environment switches:
 
 | variable | what it does |
 |---|---|
-| `FULLM_QCACHE=DIR` | caches quantised experts on disk |
-| `FULLM_EXPERT_PLACE=0` | keeps a static placement, for bit-identical outputs throughout |
-| `FULLM_KDA_CHUNKED=0` / `FULLM_MLA_PREFILL=0` | uses the token-by-token prefill paths |
+| `FULMEN_QCACHE=DIR` | caches quantised experts on disk |
+| `FULMEN_EXPERT_PLACE=0` | keeps a static placement, for bit-identical outputs throughout |
+| `FULMEN_KDA_CHUNKED=0` / `FULMEN_MLA_PREFILL=0` | uses the token-by-token prefill paths |
 
-The other `FULLM_*` variables the code reads are internal tuning and debugging switches. Their
+The other `FULMEN_*` variables the code reads are internal tuning and debugging switches. Their
 defaults are the tested configuration, and they may change or go away. Some of them slow a server
-down (for example `FULLM_MOE_HIST` and `FULLM_ROUTE_STATS`, which synchronise or write files).
+down (for example `FULMEN_MOE_HIST` and `FULMEN_ROUTE_STATS`, which synchronise or write files).
 
 ### Check and measure
 
@@ -166,8 +166,8 @@ python3 tools/bench_openai.py --model qwen3 --tokens 200 --concurrency 1,4,16 --
 python3 tools/agent_loop.py --url http://localhost:8000 --concurrency 16 --duration 120               # tool-calling agents
 python3 tools/agent_loop.py --url http://localhost:8000 --suite complex --concurrency 8 --duration 300  # complex flows
 python3 tools/bench_agent.py --url http://localhost:8000 --model qwen3 --scenario users --users 16,32
-fullm bench --model /data/qwen3-30b --backend cuda --prompt 512 --decode 64 --batch 16 --json
-fullm ppl --model /data/qwen3-30b --backend cuda --text FILE --max-tokens 4096
+fulmen bench --model /data/qwen3-30b --backend cuda --prompt 512 --decode 64 --batch 16 --json
+fulmen ppl --model /data/qwen3-30b --backend cuda --text FILE --max-tokens 4096
 ```
 
 `tools/agent_loop.py` drives an agent through `/v1/chat/completions` against a deterministic mock
@@ -185,14 +185,14 @@ state to check:
 
 One H100 80 GB (GCP a3-highgpu-1g, 26 vCPUs, 230 GB DRAM). vLLM
 0.33 and SGLang 0.5.23 ran with their defaults, and llama.cpp at e0949d0, with the same client and
-settings as FuLLM. All the H100 numbers come from one boot (2026-11-15).
+settings as Fulmen. All the H100 numbers come from one boot (2026-11-15).
 
 ### vs vLLM and SGLang: Qwen3-30B-A3B in one GPU
 
-4-bit experts with fp8 KV: FuLLM int4 against vLLM and SGLang running Qwen's GPTQ-Int4. FuLLM's lead
+4-bit experts with fp8 KV: Fulmen int4 against vLLM and SGLang running Qwen's GPTQ-Int4. Fulmen's lead
 over vLLM / SGLang:
 
-| workload | FuLLM ahead of vLLM | FuLLM ahead of SGLang |
+| workload | Fulmen ahead of vLLM | Fulmen ahead of SGLang |
 |---|---|---|
 | short replies (300 tokens), c = 1 / 4 / 16 / 32 | +43% / +32% / +20% / +14% | +28% / +29% / +17% / +29% |
 | ~6000-word prompts, c = 1 / 4 / 16 | +31% / +14% / +6% | +39% / +55% / +60% |
@@ -201,7 +201,7 @@ over vLLM / SGLang:
 
 bf16:
 
-| workload | FuLLM ahead of vLLM | FuLLM ahead of SGLang |
+| workload | Fulmen ahead of vLLM | Fulmen ahead of SGLang |
 |---|---|---|
 | short replies, c = 1 / 4 | +16% / +14% | +3% / +3% |
 | agent sessions with n-gram drafts, 16 / 32 users | +21% / +23% | +39% / +32% |
@@ -231,7 +231,7 @@ fit, `fp8` is the faster one.
 Each run is `tools/agent_loop.py`: tasks run to their answers through `/v1/chat/completions` with
 tools, thinking off. Neither engine made a protocol error.
 
-| model | FuLLM | vLLM | FuLLM / vLLM |
+| model | Fulmen | vLLM | Fulmen / vLLM |
 |---|---|---|---|
 | Qwen3-8B bf16, simple tasks, 16 agents | 2111 tasks / min | 1243 | 1.70x |
 | Qwen3-30B-A3B bf16, simple tasks, 16 agents | 974 tasks / min | 726 | 1.34x |
@@ -241,7 +241,7 @@ tools, thinking off. Neither engine made a protocol error.
 
 Qwen3-8B bf16, with a rank-16 adapter in rank-32 slots:
 
-| measurement | FuLLM | vLLM `--enable-lora` | FuLLM / vLLM |
+| measurement | Fulmen | vLLM `--enable-lora` | Fulmen / vLLM |
 |---|---|---|---|
 | decode, c = 1 | 130.5 tok/s | 115.0 | +13% |
 | prefill with a rank-128 adapter | 33442 tok/s | 25737 | +30% |
@@ -250,7 +250,7 @@ Qwen3-8B bf16, with a rank-16 adapter in rank-32 slots:
 
 Kimi Linear 48B in bf16 has 94 GB of experts. Each run serves 300-token replies; aggregate tok/s:
 
-| concurrency | FuLLM (`--gpu-experts auto`, placed by routing frequency, after a warm-up) | vLLM `--cpu-offload-gb 30` | FuLLM / vLLM |
+| concurrency | Fulmen (`--gpu-experts auto`, placed by routing frequency, after a warm-up) | vLLM `--cpu-offload-gb 30` | Fulmen / vLLM |
 |---|---|---|---|
 | 1 | 151.2 | 11.7 | 13x |
 | 4 | 401.9 | 20.5 | 20x |
@@ -260,19 +260,19 @@ Kimi Linear 48B in bf16 has 94 GB of experts. Each run serves 300-token replies;
 
 llama.cpp is the engine under Ollama; KTransformers has no Kimi Linear support.
 
-All experts in GPU memory (FuLLM fp8b vs llama.cpp Q8_0):
+All experts in GPU memory (Fulmen fp8b vs llama.cpp Q8_0):
 
-| measurement | FuLLM | llama.cpp | FuLLM / llama.cpp |
+| measurement | Fulmen | llama.cpp | Fulmen / llama.cpp |
 |---|---|---|---|
 | prefill, ~512-token prompt | 17821 tok/s | 4232 | 4.2x |
 | decode, one stream | 246.8 tok/s | 198.8 | 1.24x |
 | time to first token, one request | 29 ms | 68 ms | 2.3x sooner |
 | server, c = 1 / 4 / 8 / 16 / 32 (aggregate tok/s) | 249 / 658 / 823 / 1177 / 1430 | 184 / 433 / 484 / 545 / 639 | 1.4 / 1.5 / 1.7 / 2.2 / 2.2x |
 
-bf16 experts split between GPU memory and the CPU (FuLLM `auto`, about 80% in HBM, placed by routing
+bf16 experts split between GPU memory and the CPU (Fulmen `auto`, about 80% in HBM, placed by routing
 frequency after a warm-up; llama.cpp with 76% of experts on the GPU):
 
-| measurement | FuLLM | llama.cpp | FuLLM / llama.cpp |
+| measurement | Fulmen | llama.cpp | Fulmen / llama.cpp |
 |---|---|---|---|
 | decode, one stream | 184 tok/s | 97.8 | 1.9x |
 | server, c = 1 / 4 / 8 / 16 / 32 (aggregate tok/s) | 151 / 402 / 501 / 696 / 899 | 71 / 127 / 151 / 190 / 32 | 2.1 / 3.2 / 3.3 / 3.7 / 28x |
@@ -288,8 +288,8 @@ context gets its first token in 116 ms. With the default settings a 1M-token win
 ### vs Ollama: Inkling 2 Mini on a Mac
 
 Inkling 2 Mini (26B, 128 routed experts, 20 GB as released) on an M3 Pro with 36 GB, both engines on
-the Apple GPU. Ollama 0.40.17 runs the model on MLX and drafts with the model's own head, as FuLLM
-does here. FuLLM with `--trunk int8 --head int8`: the dense matrices (2.6 of the 5.4 GB a token
+the Apple GPU. Ollama 0.40.17 runs the model on MLX and drafts with the model's own head, as Fulmen
+does here. Fulmen with `--trunk int8 --head int8`: the dense matrices (2.6 of the 5.4 GB a token
 reads, and the 0.9 GB lm_head) as int8 with a scale per row, where Ollama keeps them bf16; the
 experts are 4 and 8 bits as released on both sides. With int8 the replies are not the bf16 ones
 token for token; `tools/agent_loop.py` (14 / 14 simple tasks, 6 / 6 complex flows, no protocol
@@ -300,7 +300,7 @@ One request at a time. Sixteen prompts, 250 tokens each: eight with a context of
 (summaries, extraction, translation, code review) and eight short ones (questions, a story, code,
 Chinese):
 
-| measurement | FuLLM, int8 | Ollama | FuLLM vs Ollama |
+| measurement | Fulmen, int8 | Ollama | Fulmen vs Ollama |
 |---|---|---|---|
 | time to first token, prompts with a context (median ratio) | 3.1 to 11.9 s | 4.2 to 16.1 s | 1.33x sooner |
 | time to first token, short prompts (median ratio) | 0.42 to 0.61 s | 0.71 to 1.17 s | 1.56x sooner |
@@ -315,9 +315,9 @@ A 2938-token prompt gets its first token in 12.1 s (Ollama 16.1 s) and the whole
 generated tokens takes 21.1 s (26.5 s); asked again, 9.3 s (10.9 s).
 
 Several requests at once (`tools/bench_openai.py`, 200 tokens each; Ollama as installed, which takes
-them one at a time, FuLLM with `--max-seqs 8`):
+them one at a time, Fulmen with `--max-seqs 8`):
 
-| short prompts, c = 1 / 2 / 4 / 8 | FuLLM, int8 | Ollama | FuLLM / Ollama |
+| short prompts, c = 1 / 2 / 4 / 8 | Fulmen, int8 | Ollama | Fulmen / Ollama |
 |---|---|---|---|
 | aggregate tok/s | 17.6 / 21.6 / 27.0 / 34.5 | 13.2 / 14.0 / 13.8 / 13.4 | 1.3 / 1.5 / 2.0 / 2.6x |
 | time to first token, median | 0.7 / 0.9 / 1.1 / 1.8 s | 1.1 / 8.3 / 22.4 / 51.9 s | 1.6 / 9.5 / 20 / 28x sooner |
@@ -325,9 +325,9 @@ them one at a time, FuLLM with `--max-seqs 8`):
 With a 1000-word context before each prompt, at c = 1 / 2 / 4: 9.6 / 11.5 / 12.1 tok/s aggregate
 (Ollama 9.0 / 9.0 / 8.5) and a median first token after 8.4 / 14.5 / 25.6 s (10.2 / 21.7 / 46.5 s).
 
-What int8 changes, FuLLM against itself and Ollama in the same hour:
+What int8 changes, Fulmen against itself and Ollama in the same hour:
 
-| measurement | FuLLM, int8 | FuLLM, bf16 | Ollama (bf16) |
+| measurement | Fulmen, int8 | Fulmen, bf16 | Ollama (bf16) |
 |---|---|---|---|
 | sixteen prompts: decode | 21.1 tok/s | 18.0 tok/s | 16.8 tok/s |
 | sixteen prompts: a step | 105 ms | 118 ms | |
@@ -351,22 +351,22 @@ matrices), a request with a
 
 ### vs vLLM on a CPU
 
-Qwen3-0.6B bf16 on an M3 Pro (vLLM 0.11 CPU), one stream, n-gram drafts off: FuLLM 61.0 tok/s,
+Qwen3-0.6B bf16 on an M3 Pro (vLLM 0.11 CPU), one stream, n-gram drafts off: Fulmen 61.0 tok/s,
 vLLM 47.5 (+28%).
 
 ## Repository
 
 | path | contents |
 |---|---|
-| `crates/fullm` | the server, scheduler, prefix cache, speculative decoding, model loaders, CLI |
-| `crates/fullm-kernels` | the executor and its kernels |
-| `crates/fullm-kernels/csrc/exec/cuda` | CUDA kernels; FlashAttention-3 vendored under `fa3/` (BSD-3) |
+| `crates/fulmen` | the server, scheduler, prefix cache, speculative decoding, model loaders, CLI |
+| `crates/fulmen-kernels` | the executor and its kernels |
+| `crates/fulmen-kernels/csrc/exec/cuda` | CUDA kernels; FlashAttention-3 vendored under `fa3/` (BSD-3) |
 | `tools/` | benchmarks, the smoke test, agent drivers, reference implementations |
 
 ## License
 
 Apache License 2.0 ([LICENSE](LICENSE)). FlashAttention-3, vendored under
-`crates/fullm-kernels/csrc/exec/cuda/fa3/`, keeps its BSD-3-Clause license
-([fa3/LICENSE](crates/fullm-kernels/csrc/exec/cuda/fa3/LICENSE)). [NOTICE](NOTICE) lists the
-third-party code and techniques FuLLM adapts or follows (tiktoken, CUTLASS, Marlin,
+`crates/fulmen-kernels/csrc/exec/cuda/fa3/`, keeps its BSD-3-Clause license
+([fa3/LICENSE](crates/fulmen-kernels/csrc/exec/cuda/fa3/LICENSE)). [NOTICE](NOTICE) lists the
+third-party code and techniques Fulmen adapts or follows (tiktoken, CUTLASS, Marlin,
 flash-linear-attention and others) and their licenses.

@@ -3,7 +3,7 @@
 """inkling2_ref.py - a plain torch reference of Inkling 2 Mini's text decoder (model_type inkling2_loop:
 thinkingmachines/Inkling-2-Mini), over the released checkpoint's own tensor names.
 
-One sequence at a time, no batch dimension, every step written out: the reference fullm's forward is
+One sequence at a time, no batch dimension, every step written out: the reference fulmen's forward is
 checked against (make_tiny_inkling2.py), itself checked against the transformers implementation
 (check_inkling2_ref.py). The vision tower and the drafter (mtp.safetensors) are not here.
 

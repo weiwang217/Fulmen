@@ -1,15 +1,15 @@
-FuLLM
+Fulmen
 Copyright 2026 Wei Wang
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE). It includes or
 adapts the third-party work below, under the licenses given.
 
 1. FlashAttention-3 (forward pass, Hopper), vendored in
-   crates/fullm-kernels/csrc/exec/cuda/fa3/ with local changes described in its README.md.
+   crates/fulmen-kernels/csrc/exec/cuda/fa3/ with local changes described in its README.md.
    https://github.com/Dao-AILab/flash-attention, BSD-3-Clause; its license is in
-   crates/fullm-kernels/csrc/exec/cuda/fa3/LICENSE.
+   crates/fulmen-kernels/csrc/exec/cuda/fa3/LICENSE.
 
-2. tiktoken: the BPE merge loop in crates/fullm/src/tokenizer.rs (byte_pair_merge_scan) is a
+2. tiktoken: the BPE merge loop in crates/fulmen/src/tokenizer.rs (byte_pair_merge_scan) is a
    port of tiktoken's _byte_pair_merge. https://github.com/openai/tiktoken, MIT License:
 
    MIT License
@@ -34,8 +34,8 @@ adapts the third-party work below, under the licenses given.
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
    SOFTWARE.
 
-3. CUTLASS: built against, not vendored (FULLM_CUTLASS_DIR). EndCausalFusion in
-   crates/fullm-kernels/csrc/exec/cuda/cutlass_ops.cu is adapted from the CausalFusion of its
+3. CUTLASS: built against, not vendored (FULMEN_CUTLASS_DIR). EndCausalFusion in
+   crates/fulmen-kernels/csrc/exec/cuda/cutlass_ops.cu is adapted from the CausalFusion of its
    example 88 (Hopper FMHA). https://github.com/NVIDIA/cutlass, BSD-3-Clause:
 
    Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -77,13 +77,13 @@ adapts the third-party work below, under the licenses given.
    - the int4-to-fp16 dequantization by magic numbers and LOP3 (kernels/formats.cuh,
      cuda/int4_gemm.cu) follows Marlin (https://github.com/IST-DASLab/marlin, Apache-2.0) and
      FasterTransformer (https://github.com/NVIDIA/FasterTransformer, Apache-2.0);
-   - the Kimi Delta Attention step order and its chunked form (crates/fullm/src/ops.rs,
+   - the Kimi Delta Attention step order and its chunked form (crates/fulmen/src/ops.rs,
      kernels/kda_chunk.cuh) follow flash-linear-attention
      (https://github.com/fla-org/flash-linear-attention, MIT) and the gated delta rule
      (Yang, Kautz and Hatamizadeh, "Gated Delta Networks", 2024);
-   - the Kimi tokenizer's split pattern (KIMI_PATTERN in crates/fullm/src/tokenizer.rs) is
+   - the Kimi tokenizer's split pattern (KIMI_PATTERN in crates/fulmen/src/tokenizer.rs) is
      Moonshot AI's, from tokenization_kimi.py of the Kimi models;
-   - the tool-calling preamble of Qwen3's chat template (crates/fullm/src/tokenizer.rs) is
+   - the tool-calling preamble of Qwen3's chat template (crates/fulmen/src/tokenizer.rs) is
      Qwen's text (https://huggingface.co/Qwen, Apache-2.0);
    - the tiny Kimi K3 test checkpoint (tests/fixtures/tiny_k3) was generated with
      make_tiny_checkpoint.py of https://github.com/FareedKhan-dev/kimi-k3-in-c (Apache-2.0).

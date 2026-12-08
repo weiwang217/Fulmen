@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """make_eagle3_scenarios.py - random runs of a model with an EAGLE-3 head, and the drafts torch expects at every draft
-call (eagle3_ref.py): what crates/fullm/tests/eagle3.rs replays on fullm and compares.
+call (eagle3_ref.py): what crates/fulmen/tests/eagle3.rs replays on fulmen and compares.
 
 A scenario is a list of ops on named sequences, as the engine drives a model: allocations (plain, or with a prefix-cache
 lookup and the rest of the prompt in step-sized chunks, the head reading each), steps (several sequences at once: prompt chunks of 1 to 32 tokens,
@@ -49,7 +49,7 @@ def main():
     ap.add_argument("--natural", action="store_true")
     a = ap.parse_args()
     ref = Ref(a.target, a.head)
-    # the same with a bf16 KV cache (fullm's default): each draft request carries both expectations
+    # the same with a bf16 KV cache (fulmen's default): each draft request carries both expectations
     ref16 = Ref(a.target, a.head, kv_bf16=True)
     vocab = ref.target.config.vocab_size
     rng = random.Random(a.seed)
@@ -90,7 +90,7 @@ def scenario(ref, ref16, rng, a, vocab, prompts):
 
     def cut(d):
         """where a prompt leaves a donor's context: on the page grid half the time (the cached page before it
-        then holds a different next token: fullm keys pages with it), else off it"""
+        then holds a different next token: fulmen keys pages with it), else off it"""
         m = rng.randrange(PAGE_GRID + 1, len(d))
         return m - m % PAGE_GRID if rng.random() < 0.5 else m - (m % PAGE_GRID == 0)
 

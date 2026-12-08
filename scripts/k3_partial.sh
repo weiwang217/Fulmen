@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 DEST=${1:?usage: k3_partial.sh DEST [N]}
 N=${2:-4}
-B=./target/release/fullm
+B=./target/release/fulmen
 python3 tools/download_k3.py "$DEST" --layers "$N"
 echo "== reference vs cuda, exact (bf16 trunk, f32 state and cache)"
 $B compare --model "$DEST" --layers "$N" --a reference --b cuda --trunk bf16

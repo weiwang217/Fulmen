@@ -4,7 +4,7 @@
 
 The full checkpoint is ~1.56 TB. `--layers N` downloads only the shards holding layers
 0..N-1 plus the model-level tensors (embedding, final norm, AttnRes output, lm_head), which
-is enough for `fullm compare --layers N` to check every kernel at the real dimensions.
+is enough for `fulmen compare --layers N` to check every kernel at the real dimensions.
 `--tokenizer-only` fetches the four small files the tokenizer and chat template need.
 
 Usage:
