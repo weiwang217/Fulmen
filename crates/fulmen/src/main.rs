@@ -302,6 +302,11 @@ struct ServeArgs {
     /// VLLM_ALLOW_RUNTIME_LORA_UPDATING is set).
     #[arg(long)]
     allow_runtime_lora: bool,
+    /// Serve vLLM's /sleep and /wake_up (its --enable-sleep-mode): any client may then put the
+    /// server to sleep, which frees its KV cache and workspace for another job on the device (a
+    /// trainer between rollouts) and holds requests until it is woken (off: 403).
+    #[arg(long)]
+    enable_sleep_mode: bool,
     /// Require `Authorization: Bearer KEY` on every route but /health (as vLLM's --api-key);
     /// default: the FULMEN_API_KEY environment variable, else none.
     #[arg(long)]
@@ -560,6 +565,7 @@ fn serve(a: ServeArgs) -> Result<()> {
         loras: std::sync::Mutex::new(loras),
         runtime_lora: a.allow_runtime_lora,
         api_key: a.api_key.or_else(|| std::env::var("FULMEN_API_KEY").ok()).filter(|k| !k.is_empty()),
+        sleep_mode: a.enable_sleep_mode,
     });
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(server::serve(state, addr))
 }

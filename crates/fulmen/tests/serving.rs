@@ -256,6 +256,21 @@ fn preempted_requests_restart_their_recurrent_state() {
     }
 }
 
+/// A model whose executor cannot give its memory back with the weights in place (K3: its state is
+/// more than a paged cache) refuses to sleep, stays awake, and loses nothing.
+#[test]
+fn a_model_that_cannot_sleep_stays_awake() {
+    let cases = oracle();
+    let h = engine(512);
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    assert_eq!(run(&h, cases[0].0.clone(), greedy(6)).0, cases[0].1[..6].to_vec());
+    let err = rt.block_on(h.sleep()).err().expect("refused");
+    assert!(format!("{err:#}").contains("cannot sleep"), "{err:#}");
+    assert!(!h.stats().asleep);
+    assert_eq!(run(&h, cases[0].0.clone(), greedy(6)).0, cases[0].1[..6].to_vec());
+    assert_eq!(rt.block_on(h.wake()).unwrap(), 0.0);
+}
+
 /// Minimal blocking HTTP/1.1 client: the response's status line and raw body.
 fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
     http_with(addr, method, path, body, "")
@@ -291,6 +306,7 @@ fn http_api_smoke() {
         loras: Default::default(),
         runtime_lora: false,
         api_key: None,
+        sleep_mode: false,
     });
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let addr = rt.block_on(async {
@@ -343,6 +359,7 @@ fn http_api_smoke() {
         loras: Default::default(),
         runtime_lora: false,
         api_key: Some("sk-test".into()),
+        sleep_mode: false,
     });
     let kaddr = rt.block_on(async {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

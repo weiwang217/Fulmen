@@ -90,6 +90,7 @@ public:
         for (auto &kv : mats_) b_->release(const_cast<void *>(kv.second.data)), b_->release(const_cast<float *>(kv.second.scale));
         for (auto &kv : vecs_) b_->release(kv.second.first);
         sample_scratch_.release(b_.get());
+        if (kv_base_) b_->release(kv_base_);
         for (void *p : owned_) b_->release(p);
         for (void *p : host_owned_) b_->host_release(p);
         ws_.reset();
@@ -656,6 +657,7 @@ public:
     void step(const sk_step_plan &pl, float *logits_out, sk_step_stats *st, int32_t *tokens_out,
               const sk_sample_row *sample, const sk_sample_io *io) override {
         if (!finalized_) throw std::runtime_error("step before finalize");
+        awake("a step");
         const auto t_start = Clock::now();
         sk_step_stats stats{};
         const int64_t N = pl.n_tokens, R = pl.n_rows, E = d_.hidden;
@@ -754,6 +756,7 @@ public:
     void draft(const sk_draft_plan &dp, int32_t k_max, int32_t *drafts) override {
         if (!eagle_) throw std::runtime_error("no EAGLE-3 head on this executor");
         if (!finalized_) throw std::runtime_error("draft before finalize");
+        awake("a draft");
         const int64_t S = dp.n_seqs, E = d_.hidden, Dv = ed_.draft_vocab;
         if (S <= 0) return;
         if (S > o_.n_slots || S > o_.max_rows || k_max < 0) throw std::runtime_error("bad draft plan: sequences");
@@ -871,10 +874,46 @@ public:
     void save_slot(int32_t, void *) override {}
     void load_slot(int32_t, const void *) override {}
 
+    // Sleep: the KV pools, the workspace, the sampling scratch and the recorded graphs (which hold
+    // the pools' and the workspace's addresses) go back to the backend; the weights and the small
+    // per-step tables stay. The backend's own scratch stays too: it grows on demand and holds no
+    // state of a sequence.
+    size_t sleep() override {
+        if (!finalized_) throw std::runtime_error("sleep before finalize");
+        if (asleep_) return 0;
+        host_.drain();  // host-tier copies still reading or writing the pools
+        b_->sync();
+        for (auto &kv : graphs_) b_->graph_release(kv.second);
+        graphs_.clear();
+        sample_scratch_.release(b_.get());
+        b_->release(kv_base_);
+        kv_base_ = nullptr;
+        k_pools_.clear(), v_pools_.clear();
+        ws_.reset();
+        asleep_ = true;
+        return kv_alloc_ + ws_bytes_;
+    }
+    void wake() override {
+        if (!asleep_) return;
+        try {
+            alloc_kv();
+            alloc_ws();
+            b_->sync();
+        } catch (...) {  // (the device is still taken:) asleep as before, to be woken again
+            if (kv_base_) b_->release(kv_base_);
+            kv_base_ = nullptr;
+            k_pools_.clear(), v_pools_.clear();
+            ws_.reset();
+            throw;
+        }
+        asleep_ = false;
+    }
+
     // the host tier: a host page is one cache page of every layer's K and V pool
     size_t page_bytes() const override { return host_.page_bytes(); }
     void reserve_host_pages(int64_t n) override { host_.reserve(n); }
     uint64_t copy_pages(bool to_host, const int32_t *dev, const int32_t *host, int64_t n) override {
+        awake("a page copy");
         return host_.copy(to_host, dev, host, n);
     }
     bool copy_done(uint64_t t) override { return host_.done(t); }
@@ -1204,7 +1243,8 @@ private:
     // one layer's K (or V) pool, in the backend's page layout
     size_t kv_bytes() const { return size_t(o_.n_pages) * b_->kv_page_bytes(kv_dt_, o_.page, d_.n_kv_heads, d_.head_dim); }
 
-    void alloc_pools() {
+    // The KV pools (at finalize, and again at wake: sleep releases them).
+    void alloc_kv() {
         // one allocation, K and V of each layer in turn at a fixed stride: a cache page of every
         // pool is then one strided block, which the host tier copies with one 2D copy per page
         // (an EAGLE-3 head's layer is one more, after the model's)
@@ -1212,8 +1252,10 @@ private:
         // (the int4 cache: each pool's ring after its pages, zeroed: its stale entries are read masked)
         const size_t extra = b_->kv_extra_bytes(kv_dt_, o_.n_slots, d_.n_kv_heads, d_.head_dim);
         const size_t stride = (kv_bytes() + extra + 255) & ~size_t(255);
-        char *base = static_cast<char *>(b_->alloc(stride * 2 * kv_layers));
-        owned_.push_back(base);
+        kv_alloc_ = stride * 2 * kv_layers;
+        char *base = static_cast<char *>(b_->alloc(kv_alloc_));
+        kv_base_ = base;
+        k_pools_.clear(), v_pools_.clear();
         for (int l = 0; l < kv_layers; ++l) {
             k_pools_.push_back(base + stride * (2 * l));
             v_pools_.push_back(base + stride * (2 * l + 1));
@@ -1223,6 +1265,20 @@ private:
         std::vector<void *> pools;
         for (int l = 0; l < kv_layers; ++l) pools.push_back(k_pools_[l]), pools.push_back(v_pools_[l]);
         host_.init(b_.get(), pools, kv_bytes() / o_.n_pages, o_.n_pages);
+    }
+
+    // The step's workspace (likewise).
+    void alloc_ws() {
+        ws_ = std::make_unique<Arena>();
+        ws_->init(b_.get(), ws_bytes_);
+    }
+
+    void awake(const char *what) const {
+        if (asleep_) throw std::runtime_error(std::string(what) + " while the executor sleeps (wake it first)");
+    }
+
+    void alloc_pools() {
+        alloc_kv();
         const int64_t N = o_.max_tokens, E = d_.hidden, R = o_.max_rows, Vv = d_.vocab;
         d_pos_ = static_cast<int32_t *>(b_->alloc(N * 4));
         d_tslot_ = static_cast<int32_t *>(b_->alloc(N * 4));
@@ -1278,9 +1334,9 @@ private:
             draft = f(N * 3 * E) + 6 * f(N * E) + f(N * 2 * E) + std::max(attn, 3 * f(N * ed_.inter)) + 3 * f(S * E) +
                     f(S * Dv) + 4096;
         }
-        ws_ = std::make_unique<Arena>();
         const size_t lora = lora_rank_ > 0 ? 2 * f(N * 3 * lora_rank_) : 0;  // lora_apply's xa, up to two a layer half
-        ws_->init(b_.get(), std::max(3 * f(N * E) + std::max(attn, mlp) + lora + 4096, draft));
+        ws_bytes_ = std::max(3 * f(N * E) + std::max(attn, mlp) + lora + 4096, draft);
+        alloc_ws();
     }
 
     template <typename T>
@@ -1362,6 +1418,9 @@ private:
     const float *final_norm_ = nullptr;
     std::vector<DenseLayer> layers_;
     std::vector<void *> k_pools_, v_pools_;
+    void *kv_base_ = nullptr;  // their one allocation (alloc_kv), of kv_alloc_ bytes
+    size_t kv_alloc_ = 0, ws_bytes_ = 0;
+    bool asleep_ = false;  // sleep(): no pools, no workspace, no graphs until wake()
     HostPages host_;  // after b_: destroyed before it
     int32_t *d_pos_ = nullptr, *d_tslot_ = nullptr, *d_pt_ = nullptr, *d_argmax_ = nullptr;
     SampleRow *d_sample_ = nullptr;

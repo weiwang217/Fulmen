@@ -910,6 +910,59 @@ pub(super) async fn flush_cache(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct SleepQuery {
+    #[serde(default)]
+    level: Option<u32>,
+}
+
+/// vLLM's /sleep?level=1: the engine lets its running requests finish, then gives the device
+/// memory that holds no weights back (the KV cache and the workspace; the prefix cache goes with
+/// them), for another job on the same device, e.g. a trainer between rollouts. The reply comes
+/// when it sleeps. Requests sent meanwhile wait for /wake_up. Unlike vLLM's level 1, the weights
+/// stay on the device; level 2 (the weights unloaded too) is not implemented.
+pub(super) async fn sleep(
+    State(st): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<SleepQuery>,
+) -> Response {
+    if !st.sleep_mode {
+        return error(StatusCode::FORBIDDEN, "sleep mode is off (serve --enable-sleep-mode)");
+    }
+    match q.level.unwrap_or(1) {
+        1 => {}
+        2 => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "sleep level 2 (the weights unloaded) is not implemented: use level 1",
+            )
+        }
+        l => return error(StatusCode::BAD_REQUEST, format!("sleep level {l}: expected 1")),
+    }
+    match st.engine.sleep().await {
+        Ok(r) => Json(json!({"is_sleeping": true, "freed_bytes": r.freed_bytes, "waited_ms": r.waited_ms,
+                             "sleep_ms": r.sleep_ms}))
+        .into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+/// vLLM's /wake_up: the engine takes its memory again and serves the requests that waited. 503
+/// while the device cannot give the memory yet (the engine sleeps on: ask again).
+pub(super) async fn wake_up(State(st): State<Arc<AppState>>) -> Response {
+    if !st.sleep_mode {
+        return error(StatusCode::FORBIDDEN, "sleep mode is off (serve --enable-sleep-mode)");
+    }
+    match st.engine.wake().await {
+        Ok(ms) => Json(json!({"is_sleeping": false, "wake_ms": ms})).into_response(),
+        Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
+    }
+}
+
+/// vLLM's /is_sleeping.
+pub(super) async fn is_sleeping(State(st): State<Arc<AppState>>) -> Response {
+    Json(json!({"is_sleeping": st.engine.stats().asleep})).into_response()
+}
+
 /// Bytes of the ids that are text, i.e. everything but control tokens.
 fn visible_bytes(tok: &dyn Tokenizer, ids: &[u32]) -> Vec<u8> {
     let vis: Vec<u32> = ids.iter().copied().filter(|&t| !tok.is_special(t)).collect();

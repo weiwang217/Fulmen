@@ -1629,6 +1629,10 @@ int sk_exec_copy_order(sk_exec *e, uint64_t ticket, char *err, int err_len) { SK
 
 int sk_exec_copy_wait(sk_exec *e, uint64_t ticket, char *err, int err_len) { SK_TRY(e->ex->copy_wait(ticket)) }
 
+int sk_exec_sleep(sk_exec *e, uint64_t *freed, char *err, int err_len) { SK_TRY(*freed = e->ex->sleep()) }
+
+int sk_exec_wake(sk_exec *e, char *err, int err_len) { SK_TRY(e->ex->wake()) }
+
 const char *sk_exec_describe(sk_exec *e) { return e->ex->describe(); }
 
 }  // extern "C"

@@ -15,10 +15,16 @@ namespace {
     throw std::runtime_error(std::string("cuda backend: ") + what + ": " + detail);
 }
 
+// A failure thrown here can be one the caller lives through (a wake refused while another job holds
+// the memory, an adapter that does not fit): the error is taken off the runtime's sticky slot first,
+// or the next SK_LAUNCH would find it there and report it as its own kernel's.
 #define SK_CUDA(call, what)                                              \
     do {                                                                 \
         cudaError_t sk_err_ = (call);                                    \
-        if (sk_err_ != cudaSuccess) cuda_fail((what), cudaGetErrorString(sk_err_)); \
+        if (sk_err_ != cudaSuccess) {                                    \
+            cudaGetLastError();                                          \
+            cuda_fail((what), cudaGetErrorString(sk_err_));              \
+        }                                                                \
     } while (0)
 
 #define SK_LAUNCH(what) SK_CUDA(cudaGetLastError(), (what))

@@ -438,6 +438,14 @@ int sk_exec_copy_done(sk_exec *e, uint64_t ticket);
 int sk_exec_copy_order(sk_exec *e, uint64_t ticket, char *err, int err_len);
 int sk_exec_copy_wait(sk_exec *e, uint64_t ticket, char *err, int err_len);
 
+/* Sleep and wake: one device shared with another job (a trainer between its rollouts). sk_exec_sleep
+ * gives the device memory that holds no weights back to the backend: the caches, the workspace and
+ * the recorded graphs; *freed gets the bytes. The caches' contents are lost, so the caller drops
+ * its sequences and its prefix cache first (host pages included). Until sk_exec_wake, which
+ * allocates them again, no other call may be made. Executors without it fail. */
+int sk_exec_sleep(sk_exec *e, uint64_t *freed, char *err, int err_len);
+int sk_exec_wake(sk_exec *e, char *err, int err_len);
+
 /* Human-readable placement summary; valid until the next call or destroy. */
 const char *sk_exec_describe(sk_exec *e);
 

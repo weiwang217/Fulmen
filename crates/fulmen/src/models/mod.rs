@@ -199,6 +199,17 @@ pub trait Model: Send {
     fn last_step(&self) -> Option<fulmen_kernels::exec::StepStats> {
         None
     }
+    /// Sleep with the weights in place (the engine's sleep level 1: the device shared with another
+    /// job, e.g. a trainer between rollouts): the device memory that holds no weights goes back
+    /// (the attention cache, the workspace). No sequence is allocated. The prefix cache is lost
+    /// with the cache. Returns the bytes released. Until `wake`, which takes the memory again
+    /// (and may fail while the device is still taken), only `capacity` and `describe` are called.
+    fn sleep(&mut self) -> Result<u64> {
+        bail!("this model cannot sleep with its weights in place (sleep level 2 unloads it)")
+    }
+    fn wake(&mut self) -> Result<()> {
+        bail!("this model cannot sleep with its weights in place")
+    }
 }
 
 /// Activations of small-batch GEMVs (the GPU's tensor-core GEMV path).

@@ -145,6 +145,7 @@ Useful flags:
 | `--no-cuda-graphs` | runs every step op by op |
 | `--api-key KEY` | requires `Authorization: Bearer KEY` on every route but `/health` (or `FULMEN_API_KEY`) |
 | `--allow-runtime-lora` | serves `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` (off by default: with it, any client can have the server read an adapter from a path) |
+| `--enable-sleep-mode` | serves `/sleep` and `/wake_up`: asleep, the server gives its KV cache and workspace back to the device (for a trainer between rollouts) and holds requests until it is woken; the weights stay loaded |
 
 Environment switches:
 

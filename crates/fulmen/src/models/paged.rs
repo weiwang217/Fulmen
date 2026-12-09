@@ -396,6 +396,23 @@ impl Paged {
         self.pool.flush() * self.page
     }
 
+    /// `Model::sleep`: the executor gives back its caches and workspace, and the prefix cache goes
+    /// with them (the host tier's pages too). An executor that cannot sleep fails first, and
+    /// nothing is lost.
+    pub fn sleep(&mut self) -> Result<u64> {
+        ensure!(self.seqs.iter().all(|s| !s.used), "sleep with sequences still allocated");
+        self.enter_pending_logged();
+        let freed = self.ex.sleep().map_err(|e| anyhow!(e))?;
+        self.pool.flush();
+        self.last = None;
+        Ok(freed)
+    }
+
+    /// `Model::wake`.
+    pub fn wake(&mut self) -> Result<()> {
+        self.ex.wake().map_err(|e| anyhow!(e))
+    }
+
     /// LoRA slots the executor reserved (`reserve_lora`).
     pub fn lora_slots(&self) -> usize {
         self.lora_slots
@@ -939,6 +956,12 @@ macro_rules! delegate_paged {
         }
         fn last_step(&self) -> Option<fulmen_kernels::exec::StepStats> {
             self.$field.last_step()
+        }
+        fn sleep(&mut self) -> anyhow::Result<u64> {
+            self.$field.sleep()
+        }
+        fn wake(&mut self) -> anyhow::Result<()> {
+            self.$field.wake()
         }
     };
 }

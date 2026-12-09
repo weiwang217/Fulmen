@@ -87,6 +87,14 @@
 //! FAILURE. If `forward` errors, every request in that batch is failed and its sequence
 //! freed: the backend may have written part of the step's state, so continuing would be
 //! silently wrong. Requests outside the batch are untouched.
+//!
+//! SLEEP (`EngineHandle::sleep`, `wake`): the device lent to another job between this one's bursts
+//! (reinforcement learning on one GPU: rollouts here, then the trainer's step). Asked to sleep,
+//! the engine admits nothing more, lets the running requests finish, then has the model give back
+//! the device memory that holds no weights (`Model::sleep`: the attention cache and the workspace,
+//! the prefix cache with them). Requests that arrive meanwhile wait in the queue, cancellable as
+//! ever, and LoRA adapters can be loaded (the trainer's new one). `wake` takes the memory again and
+//! admission resumes; it fails, and the engine sleeps on, while the device is still taken.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -356,6 +364,25 @@ pub struct Stats {
     pub finished: u64,
     pub failed: u64,
     pub capacity: Capacity,
+    /// Asleep (`EngineHandle::sleep`): nothing is admitted until `wake`.
+    pub asleep: bool,
+}
+
+/// What a sleep released, and how long it took: for the running requests to finish, then for the
+/// model to give the memory back.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct SleepReport {
+    pub freed_bytes: u64,
+    pub waited_ms: f64,
+    pub sleep_ms: f64,
+}
+
+/// The engine's sleep (see the module comment).
+enum Sleep {
+    Awake,
+    /// Asked at that time: nothing is admitted, and it sleeps once nothing runs.
+    Pending(Instant, tokio::sync::oneshot::Sender<Result<SleepReport, String>>),
+    Asleep,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -373,6 +400,9 @@ enum Cmd {
     FlushCache(tokio::sync::oneshot::Sender<usize>),
     /// An adapter into a slot (None: clear it; refused while a request runs with it).
     Lora(usize, Option<Arc<crate::models::lora::Adapter>>, tokio::sync::oneshot::Sender<Result<(), String>>),
+    Sleep(tokio::sync::oneshot::Sender<Result<SleepReport, String>>),
+    /// Replies with the milliseconds the model took to wake.
+    Wake(tokio::sync::oneshot::Sender<Result<f64, String>>),
 }
 
 struct Pending {
@@ -566,6 +596,24 @@ impl EngineHandle {
         rx.await.context("engine thread has stopped")
     }
 
+    /// Sleep (the module comment, SLEEP): resolves once the running requests have finished and the
+    /// model has given its memory back, or with the model's refusal (it then stays awake). Asleep
+    /// already: an empty report.
+    pub async fn sleep(&self) -> Result<SleepReport> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tx.send(Cmd::Sleep(tx)).ok().context("engine thread has stopped")?;
+        rx.await.context("engine thread has stopped")?.map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Wake: the model takes its memory again and admission resumes; the milliseconds it took.
+    /// A sleep still waiting for requests is called off. Fails while the device cannot give the
+    /// memory (the engine sleeps on: wake it again).
+    pub async fn wake(&self) -> Result<f64> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tx.send(Cmd::Wake(tx)).ok().context("engine thread has stopped")?;
+        rx.await.context("engine thread has stopped")?.map_err(|e| anyhow::anyhow!(e))
+    }
+
     pub fn stats(&self) -> Stats {
         self.stats.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -621,6 +669,7 @@ pub struct Engine {
     /// For the trace: the pages the first request admission turned away needed, and the running
     /// requests' expected pages beside it (0 when nothing was turned away).
     head_need: usize,
+    sleep: Sleep,
 }
 
 impl Engine {
@@ -673,6 +722,7 @@ impl Engine {
             loading: 0,
             copy_wait_ms: 0.0,
             head_need: 0,
+            sleep: Sleep::Awake,
         }
     }
 
@@ -720,12 +770,36 @@ impl Engine {
             }
             if !self.step() {
                 // Nothing could run (e.g. waiting on capacity that only a finishing request
-                // frees, which cannot happen with nothing running). Do not spin.
+                // frees, which cannot happen with nothing running; or asleep). Do not spin.
                 if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(5)) {
                     self.handle(cmd);
                 }
             }
+            self.fall_asleep();
         }
+    }
+
+    /// A pending sleep, once nothing runs: the model gives its memory back. If it refuses, the
+    /// engine stays awake and the caller is told why.
+    fn fall_asleep(&mut self) {
+        if !(matches!(self.sleep, Sleep::Pending(..)) && self.running.is_empty()) {
+            return;
+        }
+        let Sleep::Pending(asked, tx) = std::mem::replace(&mut self.sleep, Sleep::Awake) else { return };
+        let t = Instant::now();
+        let r = match self.model.sleep() {
+            Ok(freed_bytes) => {
+                self.sleep = Sleep::Asleep;
+                let (waited_ms, sleep_ms) =
+                    (t.duration_since(asked).as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3);
+                tracing::info!(freed_bytes, waited_ms, sleep_ms, "asleep");
+                Ok(SleepReport { freed_bytes, waited_ms, sleep_ms })
+            }
+            Err(e) => Err(format!("{e:#}")),
+        };
+        // the stats first: a caller that reads them on the reply sees the sleep
+        self.publish();
+        let _ = tx.send(r);
     }
 
     fn handle(&mut self, cmd: Cmd) {
@@ -754,6 +828,43 @@ impl Engine {
                     self.model.flush_prefix_cache();
                     self.publish();
                 }
+                let _ = tx.send(r);
+            }
+            Cmd::Sleep(tx) => match self.sleep {
+                Sleep::Awake => {
+                    self.sleep = Sleep::Pending(Instant::now(), tx);
+                    self.fall_asleep();
+                }
+                Sleep::Pending(..) => {
+                    let _ = tx.send(Err("a sleep is already waiting for the running requests".into()));
+                }
+                Sleep::Asleep => {
+                    let _ = tx.send(Ok(SleepReport::default()));
+                }
+            },
+            Cmd::Wake(tx) => {
+                let r = match std::mem::replace(&mut self.sleep, Sleep::Awake) {
+                    Sleep::Awake => Ok(0.0),
+                    Sleep::Pending(_, sleeper) => {
+                        let _ = sleeper.send(Err("woken before the running requests had finished".into()));
+                        Ok(0.0)
+                    }
+                    Sleep::Asleep => {
+                        let t = Instant::now();
+                        match self.model.wake() {
+                            Ok(()) => {
+                                let ms = t.elapsed().as_secs_f64() * 1e3;
+                                tracing::info!(wake_ms = ms, "awake");
+                                Ok(ms)
+                            }
+                            Err(e) => {
+                                self.sleep = Sleep::Asleep;
+                                Err(format!("{e:#}"))
+                            }
+                        }
+                    }
+                };
+                self.publish();
                 let _ = tx.send(r);
             }
         }
@@ -800,6 +911,9 @@ impl Engine {
             let _ = p.tx.send(Event::Finished { reason: FinishReason::Stop, usage });
         }
         self.head_need = 0;
+        if !matches!(self.sleep, Sleep::Awake) {
+            return; // asleep, or about to be: the queue waits for `wake`
+        }
         let mut expected: usize = self.running.iter().map(|l| self.expected_pages(l)).sum();
         let mut i = 0;
         while i < self.waiting.len() {
@@ -1542,6 +1656,7 @@ impl Engine {
             s.waiting = self.waiting.len();
             s.output_ratio = if self.admission == Admission::WorstCase { 1.0 } else { self.ratio };
             s.capacity = self.model.capacity();
+            s.asleep = matches!(self.sleep, Sleep::Asleep);
         }
     }
 }

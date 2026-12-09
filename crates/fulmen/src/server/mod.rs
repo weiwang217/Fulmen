@@ -61,6 +61,8 @@ pub struct AppState {
     pub runtime_lora: bool,
     /// Every route but /health wants `Authorization: Bearer <key>` (`serve --api-key`); None: open.
     pub api_key: Option<String>,
+    /// /sleep and /wake_up answer (`serve --enable-sleep-mode`); else 403.
+    pub sleep_mode: bool,
 }
 
 /// The sampling values a request does not set: the model's generation_config.json (`serve
@@ -114,6 +116,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/load_lora_adapter", post(openai::load_lora_adapter))
         .route("/v1/unload_lora_adapter", post(openai::unload_lora_adapter))
         .route("/reset_prefix_cache", post(openai::flush_cache))
+        .route("/sleep", post(openai::sleep))
+        .route("/wake_up", post(openai::wake_up))
+        .route("/is_sleeping", get(openai::is_sleeping))
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_key))
         .layer(axum::extract::DefaultBodyLimit::max(limit))
         .with_state(state)

@@ -614,6 +614,8 @@ extern "C" {
     fn sk_exec_copy_done(e: *mut SkExec, ticket: u64) -> i32;
     fn sk_exec_copy_order(e: *mut SkExec, ticket: u64, err: *mut c_char, len: i32) -> i32;
     fn sk_exec_copy_wait(e: *mut SkExec, ticket: u64, err: *mut c_char, len: i32) -> i32;
+    fn sk_exec_sleep(e: *mut SkExec, freed: *mut u64, err: *mut c_char, len: i32) -> i32;
+    fn sk_exec_wake(e: *mut SkExec, err: *mut c_char, len: i32) -> i32;
     fn sk_exec_describe(e: *mut SkExec) -> *const c_char;
 
     fn sk_backend_list(out: *mut c_char, len: i32) -> i32;
@@ -1517,6 +1519,25 @@ impl Executor {
     pub fn copy_wait(&mut self, ticket: u64) -> Result<(), String> {
         let mut err = err_buf();
         let rc = unsafe { sk_exec_copy_wait(self.raw.as_ptr(), ticket, err.as_mut_ptr(), ERR_LEN as i32) };
+        Self::check(rc, &err)
+    }
+
+    /// Sleep: the device memory that holds no weights goes back to the backend (the caches, whose
+    /// contents are lost, the workspace, the recorded graphs). The caller has dropped its
+    /// sequences and its prefix cache; until `wake`, nothing else may be called. Returns the
+    /// bytes released. Executors that cannot sleep with their weights in place fail.
+    pub fn sleep(&mut self) -> Result<u64, String> {
+        let mut freed = 0u64;
+        let mut err = err_buf();
+        let rc = unsafe { sk_exec_sleep(self.raw.as_ptr(), &mut freed, err.as_mut_ptr(), ERR_LEN as i32) };
+        Self::check(rc, &err).map(|_| freed)
+    }
+
+    /// Allocate what `sleep` released. On failure (the device is still taken) the executor sleeps
+    /// on, and may be woken again.
+    pub fn wake(&mut self) -> Result<(), String> {
+        let mut err = err_buf();
+        let rc = unsafe { sk_exec_wake(self.raw.as_ptr(), err.as_mut_ptr(), ERR_LEN as i32) };
         Self::check(rc, &err)
     }
 

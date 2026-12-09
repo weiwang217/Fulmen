@@ -71,8 +71,10 @@ private:
 // it), so the worker never touches the main stream, which CUDA graphs capture.
 class HostPages {
 public:
-    // pools: every paged pool ([n_pages][seg_bytes] each), in the order a host page lays them out
+    // pools: every paged pool ([n_pages][seg_bytes] each), in the order a host page lays them out.
+    // Again after the pools moved (an executor's wake), once drain() has emptied the queue.
     void init(Backend *b, std::vector<void *> pools, size_t seg_bytes, int64_t n_pages) {
+        std::lock_guard<std::mutex> g(mu_);
         b_ = b;
         pools_ = std::move(pools);
         seg_ = seg_bytes;
@@ -410,6 +412,11 @@ public:
     // the quantised-expert cache file (after reserve_gpu_experts): 1 = replaying it (set_gpu_expert
     // then ignores its data), 0 = recording it, -1 = no cache for this executor or format
     virtual int expert_cache(const char *) { return -1; }
+    // Sleep (sk_exec_sleep): the device memory that holds no weights goes back to the backend (the
+    // caches, whose contents are lost, the workspace, the recorded graphs); wake allocates it
+    // again. Between the two, only wake and the destructor may be called. Returns the bytes released.
+    virtual size_t sleep() { throw std::runtime_error("this executor cannot sleep with its weights in place"); }
+    virtual void wake() { throw std::runtime_error("this executor cannot sleep with its weights in place"); }
 
 private:
     [[noreturn]] static void no_experts() { throw std::runtime_error("this model has no routed experts"); }

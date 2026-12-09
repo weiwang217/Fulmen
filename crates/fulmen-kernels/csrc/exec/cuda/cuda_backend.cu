@@ -93,6 +93,7 @@ public:
             cudaMalloc(&lt_ws_, kLtWorkspace) != cudaSuccess) {
             cublasLtDestroy(lt_);
             lt_ = nullptr, lt_ws_ = nullptr;
+            cudaGetLastError(); // lived through: not the first launch check's error
         }
         g_pdl = kt_.pdl;
         const int tc = static_cast<int>(kTcSmem);

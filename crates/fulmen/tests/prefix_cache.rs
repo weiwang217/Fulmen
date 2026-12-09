@@ -537,6 +537,7 @@ fn http_cached_tokens_flush_and_metrics() {
         loras: Default::default(),
         runtime_lora: false,
         api_key: None,
+        sleep_mode: false,
     });
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let addr = rt.block_on(async {
@@ -600,6 +601,7 @@ fn http_n_samples_share_one_prefill() {
         loras: Default::default(),
         runtime_lora: false,
         api_key: None,
+        sleep_mode: false,
     });
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let addr = rt.block_on(async {
@@ -698,6 +700,159 @@ fn http_n_samples_share_one_prefill() {
         assert_eq!(st, 400, "n = {bad}: {b}");
         assert!(b.contains("n must be from 1 to 128"), "{b}");
     }
+    settle(&h, &setup);
+}
+
+/// Sleep and wake (the device lent to another job between bursts): a sleep waits for the running
+/// requests, then the model gives back its cache and workspace; requests sent meanwhile wait for
+/// the wake. Afterwards every reply is what it would have been, and the prefix cache starts empty.
+#[test]
+fn sleep_frees_the_cache_and_wake_resumes() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    for setup in [Setup::new(512), Setup { host: 2048, ..Setup::new(256) }] {
+        let h = setup.spawn();
+        let mut rng = Rng(91);
+        let reqs: Vec<Req> = (0..3).map(|i| (rng.tokens(30 + 9 * i), greedy(24))).collect();
+        let want = solo(&reqs, 256);
+        let long: Req = (rng.tokens(20), greedy(200));
+        let want_long = solo(std::slice::from_ref(&long), 256).remove(0);
+
+        // asked while a request writes: the sleep waits for it to end, and it ends as ever
+        let mut rx = submit(&h, &long);
+        let first = match rx.blocking_recv().expect("engine alive") {
+            Event::Token(t) => t,
+            ev => panic!("{ev:?}"),
+        };
+        let report = rt.block_on(h.sleep()).unwrap();
+        let mut tokens = vec![first];
+        loop {
+            match rx.try_recv().expect("the sleep returned while a request was still running") {
+                Event::Token(t) => tokens.push(t),
+                Event::Finished { .. } => break,
+                Event::Logprobs(_) => {}
+            }
+        }
+        assert_eq!(tokens, want_long.tokens);
+        assert!(report.freed_bytes > 0, "{report:?}");
+        let st = h.stats();
+        assert!(st.asleep && st.running == 0, "{st:?}");
+        assert_eq!(
+            st.capacity.prefix_cached_tokens + st.capacity.host_cached_tokens,
+            0,
+            "the cache went with the pool"
+        );
+        assert_eq!(rt.block_on(h.sleep()).unwrap().freed_bytes, 0, "asleep already");
+
+        // asleep: requests wait (cancellable), and a flush finds nothing
+        let mut waiting = submit(&h, &reqs[1]);
+        let (mut dropped, cancel) =
+            h.submit_cancellable(Request { prompt: reqs[2].0.clone(), params: greedy(24) }).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(waiting.try_recv().is_err(), "a request ran while the engine slept");
+        assert_eq!(h.stats().waiting, 2);
+        cancel.cancel();
+        assert_eq!(finish(&mut dropped).tokens, Vec::<u32>::new(), "cancelled while it waited");
+        assert_eq!(rt.block_on(h.flush_cache()).unwrap(), 0);
+
+        // awake: the one that waited runs; a prompt served before the sleep finds nothing cached
+        rt.block_on(h.wake()).unwrap();
+        assert!(!h.stats().asleep);
+        assert_eq!(finish(&mut waiting), want[1]);
+        let again = one(&h, &long);
+        assert_eq!(
+            (again.tokens.as_slice(), again.cached),
+            (want_long.tokens.as_slice(), 0),
+            "nothing survives a sleep"
+        );
+        assert!(one(&h, &long).cached > 0, "and the cache fills again");
+        assert_eq!(rt.block_on(h.wake()).unwrap(), 0.0, "awake already");
+
+        // cycles with requests in every state (running, queued) when the sleep is asked
+        for round in 0..6 {
+            let mut rxs: Vec<_> = reqs.iter().map(|r| submit(&h, r)).collect();
+            if round % 2 == 1 {
+                thread::sleep(Duration::from_micros(300 * round));
+            }
+            let slept = rt.block_on(h.sleep()).unwrap();
+            assert_eq!(slept.freed_bytes, report.freed_bytes, "round {round}");
+            assert!(h.stats().asleep);
+            rt.block_on(h.wake()).unwrap();
+            for (i, (rx, w)) in rxs.iter_mut().zip(&want).enumerate() {
+                assert_eq!(finish(rx).tokens, w.tokens, "round {round}, request {i}");
+            }
+        }
+        settle(&h, &setup);
+    }
+}
+
+/// vLLM's sleep endpoints: off unless the server allows them; level 1 sleeps and /wake_up wakes,
+/// /is_sleeping tells, and a request sent to a sleeping server is served after the wake.
+#[test]
+fn http_sleep_and_wake_up() {
+    let setup = Setup::new(512);
+    let h = setup.spawn();
+    let serve = |sleep_mode: bool| {
+        Arc::new(AppState {
+            engine: h.clone(),
+            tok: Arc::new(ByteTokenizer),
+            model_name: "tiny".into(),
+            special_tokens_in_prompts: false,
+            sampling_defaults: Default::default(),
+            grammars: Default::default(),
+            loras: Default::default(),
+            runtime_lora: false,
+            api_key: None,
+            sleep_mode,
+        })
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let listen = |state: Arc<AppState>| {
+        rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(l, router(state)).await.unwrap() });
+            addr
+        })
+    };
+    let (off, on) = (listen(serve(false)), listen(serve(true)));
+    fn json(b: &str) -> serde_json::Value {
+        serde_json::from_str(b).unwrap()
+    }
+    fn complete(addr: std::net::SocketAddr) -> serde_json::Value {
+        let body = r#"{"prompt": [5, 6, 7, 8, 9, 10], "max_tokens": 4, "temperature": 0}"#;
+        let (st, b) = http(addr, "POST", "/v1/completions", body);
+        assert_eq!(st, 200, "{b}");
+        json(&b)["choices"][0]["token_ids"].clone()
+    }
+    let sleeping = |addr| json(&http(addr, "GET", "/is_sleeping", "").1)["is_sleeping"].as_bool().unwrap();
+    let want = complete(on);
+
+    for path in ["/sleep", "/sleep?level=1", "/wake_up"] {
+        let (st, b) = http(off, "POST", path, "");
+        assert_eq!(st, 403, "{path}: {b}");
+        assert!(b.contains("--enable-sleep-mode"), "{b}");
+    }
+    assert!(!sleeping(off));
+    for bad in ["/sleep?level=2", "/sleep?level=0", "/sleep?level=x"] {
+        assert_eq!(http(on, "POST", bad, "").0, 400, "{bad}");
+    }
+    assert!(!sleeping(on));
+
+    let (st, b) = http(on, "POST", "/sleep?level=1", "");
+    assert_eq!(st, 200, "{b}");
+    assert!(json(&b)["is_sleeping"] == true && json(&b)["freed_bytes"].as_u64().unwrap() > 0, "{b}");
+    assert!(sleeping(on) && sleeping(off), "one engine behind both");
+    // a request to the sleeping server waits; the wake serves it
+    let waiter = thread::spawn(move || complete(on));
+    thread::sleep(Duration::from_millis(100));
+    assert!(!waiter.is_finished(), "served while asleep");
+    let (st, b) = http(on, "POST", "/wake_up", "");
+    assert_eq!(st, 200, "{b}");
+    assert!(json(&b)["is_sleeping"] == false, "{b}");
+    assert_eq!(waiter.join().unwrap(), want);
+    assert!(!sleeping(on));
+    assert_eq!(http(on, "POST", "/wake_up", "").0, 200, "awake already");
+    assert_eq!(complete(on), want);
     settle(&h, &setup);
 }
 
