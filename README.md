@@ -168,6 +168,7 @@ python3 tools/bench_openai.py --model qwen3 --tokens 200 --concurrency 1,4,16 --
 python3 tools/agent_loop.py --url http://localhost:8000 --concurrency 16 --duration 120               # tool-calling agents
 python3 tools/agent_loop.py --url http://localhost:8000 --suite complex --concurrency 8 --duration 300  # complex flows
 python3 tools/bench_agent.py --url http://localhost:8000 --model qwen3 --scenario users --users 16,32
+cargo run --release -p fulmen-loadgen -- run --url http://localhost:8000 --model qwen3 --workload stream --capacity-at 256  # load test
 fulmen bench --model /data/qwen3-30b --backend cuda --prompt 512 --decode 64 --batch 16 --json
 fulmen ppl --model /data/qwen3-30b --backend cuda --text FILE --max-tokens 4096
 ```
@@ -182,6 +183,12 @@ state to check:
 - stock counts gathered through failing calls;
 - a sub-agent asked for a result that is then emailed;
 - a team survey.
+
+`fulmen-loadgen` (`tools/loadgen`) loads any OpenAI-compatible server. `--capacity-at N` measures
+what the server completes with N requests in flight, then sends open-loop arrivals at fractions of
+that rate and reports time to first token, the gaps between chunks and the server's CPU time
+(`--server-pid`). `fulmen-loadgen fake` is a server with a known schedule to check the client
+against.
 
 ## Benchmarks
 
@@ -210,6 +217,49 @@ bf16:
 
 Qwen3-8B bf16, agent sessions with n-gram drafts at 16 / 32 users: +23% / +13% over vLLM and +46% / +48%
 over SGLang.
+
+### vs vLLM and SGLang: the server under load
+
+What the CPU side of a server costs: HTTP, the chat template, tokenizer, scheduling and streaming
+are Rust in Fulmen and Python in vLLM and SGLang. `tools/loadgen` sends streamed chat completions
+over kept-alive connections, either with a fixed number in flight (closed loop) or arriving at a
+rate whether or not earlier ones were answered (open loop, Poisson). The server had 8 cores and the
+client the other 5. Every engine ran bf16 with 256 running sequences and the same KV positions,
+drafts off; vLLM also with `--api-server-count 4` (measured 2026-12-13).
+
+The most each completed with 256 requests in flight:
+
+| workload | Fulmen | Fulmen / vLLM | Fulmen / vLLM, 4 API processes | Fulmen / SGLang |
+|---|---|---|---|---|
+| Qwen3-0.6B, short requests (16 tokens back) | 2754 requests/s | 5.2x | 2.2x | 6.3x |
+| Qwen3-0.6B, 300-token streams | 44.1k tok/s | 2.0x | 1.11x | 2.1x |
+| Qwen3-8B, short requests | 708 requests/s | 1.54x | 1.11x | 1.80x |
+
+A Python server levels off at 400-550 short requests or about 21k streamed tokens a second per API
+process, whatever the model: vLLM's API process holds one thread at a full core while the GPU idles
+40% of the time. Fulmen's engine thread spends about 0.15 ms a step, so its rate follows the GPU. On
+Qwen3-8B the GPU is the limit for 300-token streams and long prompts, and Fulmen is within 10% of
+the others there.
+
+Time to first token under open-loop arrivals, median / 99th percentile in ms. Qwen3-8B streams, each
+engine at half and at 80% of what it completed in closed loop (30-33 and 48-53 requests/s):
+
+| engine | at half | at 80% |
+|---|---|---|
+| Fulmen | 14.5 / 19.5 | 18.6 / 25.4 |
+| vLLM, 4 API processes | 27.1 / 34.7 | 34.1 / 42.2 |
+| vLLM | 29.0 / 39.2 | 45.3 / 76.3 |
+| SGLang | 25.2 / 38.4 | 53.0 / 312 |
+
+Qwen3-0.6B short requests: Fulmen at 2691 requests/s has 7.9 / 15.0 ms. vLLM at 265 requests/s has
+22.0 / 49.7, with 4 API processes at 631 requests/s 27.7 / 45.8, and SGLang at 219 requests/s
+25.8 / 98.2. (Fulmen's latencies come from a second boot the same day, on a host 1-3% faster for
+every engine.)
+
+Near the limit, at 95% of what it completed in closed loop, Fulmen answered every request on both
+models. On short requests SGLang at 95% completed 111 requests/s of the 375-417 offered and reset
+connections, and vLLM with 4 API processes on the 0.6B fell behind at 80% (906 of 1009 requests/s,
+first token at 6.3 s).
 
 ### KV cache formats: when the cache is the limit
 
@@ -364,6 +414,7 @@ vLLM 47.5 (+28%).
 | `crates/fulmen-kernels` | the executor and its kernels |
 | `crates/fulmen-kernels/csrc/exec/cuda` | CUDA kernels; FlashAttention-3 vendored under `fa3/` (BSD-3) |
 | `tools/` | benchmarks, the smoke test, agent drivers, reference implementations |
+| `tools/loadgen` | `fulmen-loadgen`, the load generator (open-loop and closed-loop arrivals) |
 
 ## License
 

@@ -1,0 +1,23 @@
+[package]
+name = "fulmen-loadgen"
+description = "Load generator for OpenAI-compatible streaming servers: open-loop arrivals, latency percentiles, server CPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "fulmen-loadgen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+tokio = { workspace = true, features = ["time", "io-util"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"

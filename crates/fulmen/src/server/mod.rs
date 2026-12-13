@@ -151,6 +151,13 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 pub async fn serve(state: Arc<AppState>, addr: SocketAddr) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
     tracing::info!("serving {} on http://{}", state.model_name, listener.local_addr()?);
+    // No Nagle: a reply's headers go out when the request is admitted, and on a kept-alive connection
+    // the client holds its ACK of them for 40 ms (Linux's delayed ACK); with Nagle's algorithm the first
+    // token then waits for that ACK, and every reply's first token comes at 40 ms however fast the step
+    // (tools/loadgen, 2026-12-13: 40.7 ms at every load on an H100, where the step was done at ~20).
+    let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
     axum::serve(listener, router(state))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

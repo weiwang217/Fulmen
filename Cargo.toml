@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/fulmen-kernels", "crates/fulmen"]
+members = ["crates/fulmen-kernels", "crates/fulmen", "tools/loadgen"]
+# the engine; the load generator builds with -p fulmen-loadgen
+default-members = ["crates/fulmen-kernels", "crates/fulmen"]
 
 [workspace.package]
 version = "0.1.0"
